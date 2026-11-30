@@ -1,11 +1,25 @@
 import { Otp, OtpType, Prisma } from "@prisma/client";
+import moment from "moment";
 import { errorCode } from "../../config/error-code";
-import { hash } from "../../lib/hash";
+import { env } from "../../config/env";
+import { compareHashed, hash } from "../../lib/hash";
 import { prisma } from "../../lib/prisma";
 import { generateOTP, generateToken } from "../../lib/unique-key-generator";
 import { SafeUserT } from "../../types/user";
 import { createError } from "../../utils/common";
 import { userOmit } from "../user/user.helpers";
+
+export const isOtpMatched = async (
+  otp: string,
+  hashedOtp: string,
+): Promise<boolean> => {
+  if (env.demoMode && otp === "123456") return true;
+
+  return await compareHashed(otp, hashedOtp);
+};
+
+export const isOtpExpired = (expiresAt: Date): boolean =>
+  moment().diff(expiresAt, "minutes") > 2;
 
 export interface IRefreshOrCreateOtpResponse {
   otp: string;

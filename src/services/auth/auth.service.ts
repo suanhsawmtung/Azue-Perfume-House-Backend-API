@@ -1,7 +1,6 @@
 import { AuthProvider, OtpType } from "@prisma/client";
 import "dotenv/config";
 import jwt from "jsonwebtoken";
-import moment from "moment";
 import { env } from "../../config/env";
 import redisClient from "../../config/redis";
 import { UserDto } from "../../dtos/user.dto";
@@ -34,6 +33,8 @@ import {
   invalidPasswordError,
   invalidRefreshTokenError,
   invalidTokenError,
+  isOtpMatched,
+  isOtpExpired,
   otpNotExistError,
   otpNotVerifiedError,
   refreshOrCreateOtp,
@@ -73,12 +74,14 @@ export class AuthService implements IAuthService {
         verifiedAt: new Date(),
       });
 
-      await this.emailService.sendOtpEmail(email, otp);
+      const emailSent = await this.emailService.sendOtpEmail(email, otp);
 
       return {
         data: result,
         success: true,
-        message: "OTP sent successfully",
+        message: emailSent
+          ? "OTP sent successfully"
+          : "Demo OTP is ready for verification",
       };
     }
 
@@ -96,7 +99,7 @@ export class AuthService implements IAuthService {
       verifiedAt: new Date(),
     });
 
-    await this.emailService.sendOtpEmail(email, otp);
+    const emailSent = await this.emailService.sendOtpEmail(email, otp);
 
     return {
       data: {
@@ -104,7 +107,9 @@ export class AuthService implements IAuthService {
         token: result.token,
       },
       success: true,
-      message: `We sent OTP to ${result.email}`,
+      message: emailSent
+        ? `We sent OTP to ${result.email}`
+        : "Demo OTP is ready for verification",
     };
   }
 
@@ -136,13 +141,11 @@ export class AuthService implements IAuthService {
       throw invalidTokenError();
     }
 
-    const isMatched =
-      (env.appEnv !== "production" && otp === "123456") ||
-      (await compareHashed(otp, otpRow.otp));
+    const isMatched = await isOtpMatched(otp, otpRow.otp);
 
     if (!isMatched) throw unmatchedOtpError();
 
-    const isExpired = moment().diff(otpRow.expiresAt, "minutes") > 2;
+    const isExpired = isOtpExpired(otpRow.expiresAt);
     if (isExpired) throw expiredOtpError();
 
     const sessionId = generateToken();
@@ -320,7 +323,7 @@ export class AuthService implements IAuthService {
       type: OtpType.RESET_PASSWORD,
     });
 
-    await this.emailService.sendOtpEmail(email, otp);
+    const emailSent = await this.emailService.sendOtpEmail(email, otp);
 
     return {
       data: {
@@ -328,7 +331,9 @@ export class AuthService implements IAuthService {
         token: result.token,
       },
       success: true,
-      message: `We sent OTP to ${result.email}`,
+      message: emailSent
+        ? `We sent OTP to ${result.email}`
+        : "Demo OTP is ready for verification",
     };
   }
 
@@ -354,7 +359,7 @@ export class AuthService implements IAuthService {
       type,
     });
 
-    await this.emailService.sendOtpEmail(email, otp);
+    const emailSent = await this.emailService.sendOtpEmail(email, otp);
 
     return {
       data: {
@@ -362,7 +367,9 @@ export class AuthService implements IAuthService {
         token: result.token,
       },
       success: true,
-      message: `We sent OTP to ${result.email}`,
+      message: emailSent
+        ? `We sent OTP to ${result.email}`
+        : "Demo OTP is ready for verification",
     };
   }
 
@@ -394,13 +401,11 @@ export class AuthService implements IAuthService {
       throw invalidTokenError();
     }
 
-    const isMatched =
-      (env.appEnv !== "production" && otp === "123456") ||
-      (await compareHashed(otp, otpRow.otp));
+    const isMatched = await isOtpMatched(otp, otpRow.otp);
 
     if (!isMatched) throw unmatchedOtpError();
 
-    const isExpired = moment().diff(otpRow.expiresAt, "minutes") > 2;
+    const isExpired = isOtpExpired(otpRow.expiresAt);
     if (isExpired) throw expiredOtpError();
 
     const result = await updateOtp(otpRow.id, {
@@ -449,7 +454,7 @@ export class AuthService implements IAuthService {
       throw invalidTokenError();
     }
 
-    const isExpired = moment().diff(otpRow.expiresAt, "minutes") > 2;
+    const isExpired = isOtpExpired(otpRow.expiresAt);
     if (isExpired) {
       await updateOtp(otpRow.id, { verifiedAt: null });
       throw expiredOtpError();
