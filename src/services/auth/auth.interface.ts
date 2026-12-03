@@ -1,4 +1,3 @@
-import { OtpType } from "@prisma/client";
 import {
   IForgotPasswordData,
   ILoginData,
@@ -8,6 +7,7 @@ import {
   IVerifyResetOtpData,
 } from "../../types/auth";
 import { ServiceResponseT } from "../../types/common";
+import { OtpType } from "../../types/otp";
 import { SafeUserT } from "../../types/user";
 
 export interface IAuthService {

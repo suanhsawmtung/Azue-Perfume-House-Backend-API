@@ -19,6 +19,11 @@ export const env = {
   serverUrl: process.env.SERVER_URL || "http://localhost:8080",
   webUrl: process.env.WEB_URL || "http://localhost:5173",
   redisUrl: process.env.REDIS_URL || "redis://localhost:6379",
+  otpRedisRetentionSeconds: Math.max(
+    1,
+    Number.parseInt(process.env.OTP_REDIS_RETENTION_SECONDS || "300", 10) ||
+      300,
+  ),
   databaseUrl: process.env.DATABASE_URL || "",
   jwt: {
     accessTokenSecret: process.env.ACCESS_TOKEN_SECRET_KEY || "access_secret",

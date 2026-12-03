@@ -244,17 +244,6 @@ model Transaction {
   @@index([direction])
 }
 
-model Otp {
-  id         Int       @id @default(autoincrement())
-  email      String    @unique
-  otp        String
-  token      String?
-  type       OtpType
-  verifiedAt DateTime?
-  expiresAt  DateTime
-  createdAt  DateTime  @default(now())
-}
-
 model Category {
   id        Int       @id @default(autoincrement())
   name      String    @db.VarChar(52)
@@ -465,9 +454,4 @@ enum InventoryType {
 enum AuthProvider {
   EMAIL
   GOOGLE
-}
-
-enum OtpType {
-  VERIFY_EMAIL
-  RESET_PASSWORD
 }
