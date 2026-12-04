@@ -1,4 +1,4 @@
-import { AuthProvider, OtpType } from "@prisma/client";
+import { AuthProvider } from "@prisma/client";
 import "dotenv/config";
 import jwt from "jsonwebtoken";
 import { env } from "../../config/env";
@@ -27,7 +27,9 @@ import {
   updateUserRecord,
 } from "../user/user.helpers";
 import {
-  deleteOtp,
+  atomicallyConsumeEmailVerificationOtp,
+  atomicallyConsumeOtp,
+  atomicallyVerifyOtp,
   expiredOtpError,
   getOtpByEmail,
   invalidPasswordError,
@@ -37,15 +39,17 @@ import {
   isOtpExpired,
   otpNotExistError,
   otpNotVerifiedError,
+  otpAttemptLimitExceededError,
   refreshOrCreateOtp,
   retryAndLogoutError,
   unauthenticatedError,
   unmatchedOtpError,
-  updateOtp,
+  recordOtpFailure,
   userNotExistsError,
   userNotVerifiedError,
   verifiedUserAlreadyExistsError,
 } from "./auth.helpers";
+import { OtpType } from "../../types/otp";
 import { IAuthService } from "./auth.interface";
 
 export class AuthService implements IAuthService {
@@ -77,7 +81,10 @@ export class AuthService implements IAuthService {
       const emailSent = await this.emailService.sendOtpEmail(email, otp);
 
       return {
-        data: result,
+        data: {
+          email: result.email,
+          token: result.token,
+        },
         success: true,
         message: emailSent
           ? "OTP sent successfully"
@@ -136,6 +143,10 @@ export class AuthService implements IAuthService {
       throw otpNotExistError();
     }
 
+    if (isOtpExpired(otpRow.expiresAt)) {
+      throw expiredOtpError();
+    }
+
     const isTokenInvalid = token !== otpRow.token;
     if (isTokenInvalid) {
       throw invalidTokenError();
@@ -143,10 +154,20 @@ export class AuthService implements IAuthService {
 
     const isMatched = await isOtpMatched(otp, otpRow.otp);
 
-    if (!isMatched) throw unmatchedOtpError();
+    if (!isMatched) {
+      if (await recordOtpFailure({ email, type: OtpType.VERIFY_EMAIL })) {
+        throw otpAttemptLimitExceededError();
+      }
+      throw unmatchedOtpError();
+    }
 
-    const isExpired = isOtpExpired(otpRow.expiresAt);
-    if (isExpired) throw expiredOtpError();
+    const consumeResult = await atomicallyConsumeEmailVerificationOtp({
+      email,
+      type: OtpType.VERIFY_EMAIL,
+      token,
+    });
+    if (consumeResult === -1) throw expiredOtpError();
+    if (consumeResult !== 1) throw otpNotExistError();
 
     const sessionId = generateToken();
     const sessionKey = `session:${user.id}:${sessionId}`;
@@ -178,8 +199,6 @@ export class AuthService implements IAuthService {
     const updatedUser = await updateUserRecord(user.id, {
       emailVerifiedAt: new Date(),
     });
-
-    await deleteOtp({ email, type: OtpType.VERIFY_EMAIL });
 
     return {
       data: {
@@ -396,6 +415,10 @@ export class AuthService implements IAuthService {
       throw otpNotExistError();
     }
 
+    if (isOtpExpired(otpRow.expiresAt)) {
+      throw expiredOtpError();
+    }
+
     const isTokenInvalid = token !== otpRow.token;
     if (isTokenInvalid) {
       throw invalidTokenError();
@@ -403,19 +426,25 @@ export class AuthService implements IAuthService {
 
     const isMatched = await isOtpMatched(otp, otpRow.otp);
 
-    if (!isMatched) throw unmatchedOtpError();
+    if (!isMatched) {
+      if (await recordOtpFailure({ email, type: OtpType.RESET_PASSWORD })) {
+        throw otpAttemptLimitExceededError();
+      }
+      throw unmatchedOtpError();
+    }
 
-    const isExpired = isOtpExpired(otpRow.expiresAt);
-    if (isExpired) throw expiredOtpError();
-
-    const result = await updateOtp(otpRow.id, {
-      verifiedAt: new Date(),
+    const verifyResult = await atomicallyVerifyOtp({
+      email,
+      type: OtpType.RESET_PASSWORD,
+      token,
     });
+    if (verifyResult === -1) throw expiredOtpError();
+    if (verifyResult !== 1) throw otpNotExistError();
 
     return {
       data: {
-        email: result.email,
-        token: result.token,
+        email: otpRow.email,
+        token: otpRow.token,
       },
       success: true,
       message: "OTP is successfully verified.",
@@ -445,6 +474,10 @@ export class AuthService implements IAuthService {
       throw otpNotExistError();
     }
 
+    if (isOtpExpired(otpRow.expiresAt)) {
+      throw expiredOtpError();
+    }
+
     if (!otpRow.verifiedAt) {
       throw otpNotVerifiedError();
     }
@@ -454,11 +487,13 @@ export class AuthService implements IAuthService {
       throw invalidTokenError();
     }
 
-    const isExpired = isOtpExpired(otpRow.expiresAt);
-    if (isExpired) {
-      await updateOtp(otpRow.id, { verifiedAt: null });
-      throw expiredOtpError();
-    }
+    const consumeResult = await atomicallyConsumeOtp({
+      email,
+      type: OtpType.RESET_PASSWORD,
+      token,
+    });
+    if (consumeResult === -1) throw expiredOtpError();
+    if (consumeResult !== 1) throw otpNotVerifiedError();
 
     const result = await updateUserRecord(user.id, {
       password: await hash(password),

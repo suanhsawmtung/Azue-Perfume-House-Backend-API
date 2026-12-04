@@ -1,5 +1,5 @@
-import { OtpType } from "@prisma/client";
 import { body } from "express-validator";
+import { OtpType } from "../types/otp";
 
 export const registerValidation = [
   body("email", "Invalid email address!")

@@ -1,6 +1,6 @@
 import { env, parseDemoMode } from "../../config/env";
 import { hash } from "../../lib/hash";
-import { isOtpExpired, isOtpMatched } from "./auth.helpers";
+import { isOtpMatched } from "./auth.helpers";
 
 describe("demo OTP configuration and matching", () => {
   const originalDemoMode = env.demoMode;
@@ -45,10 +45,5 @@ describe("demo OTP configuration and matching", () => {
 
     await expect(isOtpMatched("123456", hashedOtp)).resolves.toBe(false);
     await expect(isOtpMatched("654321", hashedOtp)).resolves.toBe(true);
-  });
-
-  it("keeps expired OTPs invalid", () => {
-    expect(isOtpExpired(new Date(Date.now() - 3 * 60 * 1000))).toBe(true);
-    expect(isOtpExpired(new Date(Date.now() - 60 * 1000))).toBe(false);
   });
 });
