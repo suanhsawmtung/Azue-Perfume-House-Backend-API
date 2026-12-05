@@ -1,10 +1,10 @@
 import { Request, Response } from "express";
-import { createError } from "./utils/common";
-import { env } from "./config/env";
-import { errorHandler } from "./middlewares/global-error-handler";
-import { cleanupUploadedFiles } from "./utils/file-cleanup";
+import { createError } from "../../src/utils/common";
+import { env } from "../../src/config/env";
+import { errorHandler } from "../../src/middlewares/global-error-handler";
+import { cleanupUploadedFiles } from "../../src/utils/file-cleanup";
 
-jest.mock("./utils/file-cleanup", () => ({
+jest.mock("../../src/utils/file-cleanup", () => ({
   cleanupUploadedFiles: jest.fn().mockResolvedValue(undefined),
 }));
 

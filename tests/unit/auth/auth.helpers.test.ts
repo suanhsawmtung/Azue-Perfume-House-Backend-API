@@ -1,6 +1,6 @@
-import { env, parseDemoMode } from "../../config/env";
-import { hash } from "../../lib/hash";
-import { isOtpMatched } from "./auth.helpers";
+import { env, parseDemoMode } from "../../../src/config/env";
+import { hash } from "../../../src/lib/hash";
+import { isOtpMatched } from "../../../src/services/auth/auth.helpers";
 
 describe("demo OTP configuration and matching", () => {
   const originalDemoMode = env.demoMode;
