@@ -1,7 +1,7 @@
 const records = new Map<string, Record<string, string>>();
 const expirations = new Map<string, number>();
 
-jest.mock("../../config/redis", () => ({
+jest.mock("../../../src/config/redis", () => ({
   __esModule: true,
   default: {
     hGetAll: jest.fn(async (key: string) => records.get(key) || {}),
@@ -62,8 +62,8 @@ import {
   MAX_OTP_ATTEMPTS,
   recordOtpFailure,
   refreshOrCreateOtp,
-} from "./auth.helpers";
-import { OtpType } from "../../types/otp";
+} from "../../../src/services/auth/auth.helpers";
+import { OtpType } from "../../../src/types/otp";
 
 describe("Redis OTP storage", () => {
   beforeEach(() => {

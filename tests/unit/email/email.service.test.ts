@@ -1,8 +1,8 @@
-import { env } from "../../config/env";
-import { createEmailProvider } from "./email.factory";
-import { EmailService } from "./email.service";
+import { env } from "../../../src/config/env";
+import { createEmailProvider } from "../../../src/services/email/email.factory";
+import { EmailService } from "../../../src/services/email/email.service";
 
-jest.mock("./email.factory", () => ({
+jest.mock("../../../src/services/email/email.factory", () => ({
   createEmailProvider: jest.fn(),
 }));
 
