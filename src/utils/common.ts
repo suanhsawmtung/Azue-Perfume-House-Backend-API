@@ -13,14 +13,17 @@ export const createError = ({
   message,
   status,
   code,
+  details,
 }: {
   message: string;
   status: number;
   code: string;
+  details?: unknown;
 }) => {
   const error: any = new Error(message);
   error.status = status;
   error.code = code;
+  if (details !== undefined) error.details = details;
 
   return error;
 };

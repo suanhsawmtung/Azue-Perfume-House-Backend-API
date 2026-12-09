@@ -3,7 +3,6 @@ import {
   OrderPaymentStatus,
   OrderSource,
   OrderStatus,
-  ReservationStatus,
 } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 import { CursorPaginationResultT, ServiceResponseT } from "../../types/common";
@@ -25,6 +24,20 @@ import { OrderDto } from "../../dtos/order.dto";
 import { createError } from "../../utils/common";
 import { findUserById } from "../user/user.helpers";
 import { IOrderService } from "./order.interface";
+import {
+  aggregateReservationRequests,
+  InsufficientStockError,
+  releaseActiveReservations,
+  reserveOrderInventory,
+} from "../inventory/reservation.service";
+import {
+  completeIdempotencyRecord,
+  createIdempotencyRecord,
+  findIdempotencyRecord,
+  hashIdempotencyPayload,
+} from "../idempotency/idempotency.service";
+import { IdempotencyScope, IdempotencyStatus } from "@prisma/client";
+import { lockOrderForUpdate } from "./order-locking";
 
 export class OrderService implements IOrderService {
   async listMyOrders(
@@ -153,6 +166,14 @@ export class OrderService implements IOrderService {
     }
 
     const result = await prisma.$transaction(async (tx) => {
+      const current = await lockOrderForUpdate(tx, order.id);
+      if (!current || !([OrderStatus.PENDING, OrderStatus.ACCEPTED] as OrderStatus[]).includes(current.status)) {
+        throw createError({
+          message: "Order has changed and can no longer be cancelled.",
+          status: 409,
+          code: errorCode.invalid,
+        });
+      }
       const updatedOrder = await tx.order.update({
         where: {
           id: order.id,
@@ -163,29 +184,7 @@ export class OrderService implements IOrderService {
         },
       });
 
-      const activeReservations = await tx.reservation.findMany({
-        where: {
-          orderId: order.id,
-          status: ReservationStatus.ACTIVE,
-        },
-      });
-
-      await tx.reservation.updateMany({
-        where: {
-          orderId: order.id,
-          status: ReservationStatus.ACTIVE,
-        },
-        data: { status: ReservationStatus.RELEASED },
-      });
-
-      for (const reservation of activeReservations) {
-        await tx.productVariant.update({
-          where: { id: reservation.productVariantId },
-          data: {
-            reserved: { decrement: reservation.quantity },
-          },
-        });
-      }
+      await releaseActiveReservations(tx, order.id);
 
       return updatedOrder;
     });
@@ -204,6 +203,7 @@ export class OrderService implements IOrderService {
       customerAddress,
       customerNotes,
       items,
+      idempotencyKey,
       imageFilename,
       imagePublicId,
       userId,
@@ -234,100 +234,140 @@ export class OrderService implements IOrderService {
         code: errorCode.invalid,
       });
     }
+    if (!idempotencyKey || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(idempotencyKey)) {
+      throw createError({ message: "A valid Idempotency-Key UUID is required.", status: 400, code: errorCode.invalid });
+    }
 
-    const result = await prisma.$transaction(async (tx) => {
-      let calculatedTotalPrice = 0;
-      const verifiedItems = [];
+    let aggregatedItems;
+    try {
+      aggregatedItems = aggregateReservationRequests(items.map((item) => ({
+        productVariantId: Number(item.productVariantId),
+        quantity: Number(item.quantity),
+      })));
+    } catch (error) {
+      throw createError({ message: error instanceof Error ? error.message : "Invalid order items.", status: 422, code: errorCode.invalid });
+    }
 
-      const variantIds = items.map((item) => Number(item.productVariantId));
-      const variants = await tx.productVariant.findMany({
-        where: { id: { in: variantIds } },
-      });
+    const requestPayload = {
+      customerName: customerName?.trim() ?? null,
+      customerPhone: customerPhone?.trim() ?? null,
+      customerAddress: customerAddress?.trim() ?? null,
+      customerNotes: customerNotes?.trim() ?? null,
+      items: aggregatedItems,
+    };
+    const requestHash = hashIdempotencyPayload(requestPayload);
+    const windowHours = Number(process.env.PAYMENT_SUBMISSION_WINDOW_HOURS ?? 24);
+    if (!Number.isFinite(windowHours) || windowHours <= 0) {
+      throw new Error("PAYMENT_SUBMISSION_WINDOW_HOURS must be a positive number.");
+    }
 
-      const variantMap = new Map(variants.map((v) => [v.id, v]));
-
-      for (const item of items) {
-        const itemIdNum = Number(item.productVariantId);
-        const variant = variantMap.get(itemIdNum);
-
-        if (!variant) {
-          throw createError({
-            message: `Product variant not found`,
-            status: 400,
-            code: errorCode.notFound,
-          });
-        }
-
-        const quantityNum = Number(item.quantity);
-        const priceNum =
-          Number(variant.discount) > 0
-            ? Number(variant.discount)
-            : Number(variant.price);
-
-        calculatedTotalPrice += priceNum * quantityNum;
-        verifiedItems.push({
-          itemId: itemIdNum,
-          quantity: quantityNum,
-          price: priceNum,
-        });
+    const loadIdempotentOrder = async (record: {
+      userId: number | null;
+      requestHash: string;
+      status: IdempotencyStatus;
+      resourceId: number | null;
+    }) => {
+      if (record.userId !== orderUserId || record.requestHash !== requestHash) {
+        throw createError({ message: "Idempotency-Key was already used with a different request.", status: 409, code: errorCode.invalid });
       }
+      if (record.status !== IdempotencyStatus.COMPLETED || record.resourceId === null) {
+        throw createError({ message: "A request with this Idempotency-Key is still being processed.", status: 409, code: errorCode.invalid });
+      }
+      const original = await prisma.order.findFirst({
+        where: { id: record.resourceId, userId: orderUserId, deletedAt: null },
+        include: { orderItems: true },
+      });
+      if (!original) throw createError({ message: "The original order for this key is unavailable.", status: 409, code: errorCode.invalid });
+      return original;
+    };
 
-      const order = await tx.order.create({
-        data: {
-          code: generateOrderCode(),
+    let result: Order;
+    try {
+      result = await prisma.$transaction(async (tx) => {
+        const existingKey = await findIdempotencyRecord(tx, idempotencyKey, IdempotencyScope.ORDER_CREATE);
+        if (existingKey) return loadIdempotentOrder(existingKey);
+
+        const idempotencyRecord = await createIdempotencyRecord(tx, {
+          key: idempotencyKey,
+          scope: IdempotencyScope.ORDER_CREATE,
           userId: orderUserId,
-          totalPrice: calculatedTotalPrice,
-          source: OrderSource.CUSTOMER,
-          status: OrderStatus.PENDING,
-          paymentStatus: OrderPaymentStatus.UNPAID,
-          customerName: customerName ? customerName.trim() : null,
-          customerPhone: customerPhone ? customerPhone.trim() : null,
-          customerAddress: customerAddress ? customerAddress.trim() : null,
-          customerNotes: customerNotes ? customerNotes.trim() : null,
-          image: imageFilename || null,
-          imagePublicId: imagePublicId || null,
-          orderItems: {
-            create: verifiedItems.map((item) => ({
+          requestPayload,
+        });
+
+        const variants = await tx.productVariant.findMany({
+          where: { id: { in: aggregatedItems.map((item) => item.productVariantId) }, isActive: true, deletedAt: null },
+        });
+        const variantMap = new Map(variants.map((variant) => [variant.id, variant]));
+        const verifiedItems = aggregatedItems.map((item) => {
+          const variant = variantMap.get(item.productVariantId);
+          if (!variant) throw createError({ message: "Product variant not found or inactive.", status: 404, code: errorCode.notFound });
+          return {
+            itemId: item.productVariantId,
+            quantity: item.quantity,
+            price: Number(variant.discount) > 0 ? Number(variant.discount) : Number(variant.price),
+          };
+        });
+        const calculatedTotalPrice = verifiedItems.reduce((sum, item) => sum + item.price * item.quantity, 0);
+
+        const order = await tx.order.create({
+          data: {
+            code: generateOrderCode(),
+            userId: orderUserId,
+            totalPrice: calculatedTotalPrice,
+            source: OrderSource.CUSTOMER,
+            status: OrderStatus.PENDING,
+            paymentStatus: OrderPaymentStatus.UNPAID,
+            customerName: customerName ? customerName.trim() : null,
+            customerPhone: customerPhone ? customerPhone.trim() : null,
+            customerAddress: customerAddress ? customerAddress.trim() : null,
+            customerNotes: customerNotes ? customerNotes.trim() : null,
+            paymentSubmissionDeadline: new Date(Date.now() + windowHours * 60 * 60 * 1000),
+            image: imageFilename || null,
+            imagePublicId: imagePublicId || null,
+            orderItems: { create: verifiedItems.map((item) => ({
               productVariantId: item.itemId,
               quantity: item.quantity,
               price: item.price,
-            })),
+            })) },
           },
-        },
-        include: { orderItems: true },
-      });
-
-      for (const item of verifiedItems) {
-        const updated = await tx.productVariant.updateMany({
-          where: {
-            id: item.itemId,
-            stock: { gte: item.quantity },
-          },
-          data: {
-            reserved: { increment: item.quantity },
-          },
+          include: { orderItems: true },
         });
 
-        if (updated.count === 0) {
-          throw createError({
-            message: `Product variant not found or stock is not enough`,
-            status: 400,
-            code: errorCode.invalid,
-          });
+        try {
+          await reserveOrderInventory(tx, verifiedItems.map((item) => ({ productVariantId: item.itemId, quantity: item.quantity })), order.id);
+        } catch (error) {
+          if (error instanceof InsufficientStockError) {
+            throw createError({
+              message: "Some items no longer have enough available stock.",
+              status: 409,
+              code: errorCode.invalid,
+              details: {
+                code: "INSUFFICIENT_STOCK",
+                items: [{
+                  productVariantId: error.productVariantId,
+                  requestedQuantity: error.requestedQuantity,
+                  availableQuantity: error.availableQuantity,
+                }],
+              },
+            });
+          }
+          throw error;
         }
 
-        await tx.reservation.create({
-          data: {
-            productVariantId: item.itemId,
-            orderId: order.id,
-            quantity: item.quantity,
-            status: ReservationStatus.ACTIVE,
-          },
+        await completeIdempotencyRecord(tx, idempotencyRecord.id, {
+          resourceType: "Order",
+          resourceId: order.id,
+          resourceCode: order.code,
         });
-      }
-
-      return order;
-    });
+        return order;
+      });
+    } catch (error) {
+      const existingKey = await prisma.idempotencyKey.findUnique({
+        where: { scope_key: { scope: IdempotencyScope.ORDER_CREATE, key: idempotencyKey } },
+      });
+      if (!existingKey) throw error;
+      result = await loadIdempotentOrder(existingKey);
+    }
 
     return {
       success: true,

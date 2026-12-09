@@ -66,6 +66,7 @@ export const placeOrder = async (
       imageFilename: storageFile?.value || file?.filename,
       imagePublicId: storageFile?.publicId,
       userId: req.userId,
+      idempotencyKey: req.get("Idempotency-Key") || "",
     });
 
     return res.status(201).json(result);

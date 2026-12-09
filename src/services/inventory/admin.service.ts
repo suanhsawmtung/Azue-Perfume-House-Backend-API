@@ -16,6 +16,7 @@ import {
   buildInventoryWhereClause,
   parseInventoryQueryParams,
 } from "./inventory.helpers";
+import { assertStockAdjustmentAllowed } from "./reservation.service";
 import { IAdminInventoryService } from "./inventory.interface";
 
 export class AdminInventoryService implements IAdminInventoryService {
@@ -144,9 +145,18 @@ export class AdminInventoryService implements IAdminInventoryService {
     }
 
     await prisma.$transaction(async (tx) => {
-      const variant = await tx.productVariant.findUnique({
-        where: { id: productVariantId },
-      });
+      const variantRows = await tx.$queryRaw<{
+        id: number;
+        stock: number;
+        reserved: number;
+        totalCost: number;
+      }[]>`
+        SELECT "id", "stock", "reserved", "totalCost"
+        FROM "ProductVariant"
+        WHERE "id" = ${productVariantId}
+        FOR UPDATE
+      `;
+      const variant = variantRows[0];
 
       if (!variant) {
         throw createError({
@@ -205,6 +215,16 @@ export class AdminInventoryService implements IAdminInventoryService {
           if (newStock < quantity) {
             throw createError({
               message: "Insufficient stock for this inventory transaction.",
+              status: 400,
+              code: errorCode.invalid,
+            });
+          }
+
+          try {
+            assertStockAdjustmentAllowed(newStock, variant.reserved, quantity);
+          } catch (error) {
+            throw createError({
+              message: error instanceof Error ? error.message : "Stock cannot be reduced below reserved quantity.",
               status: 400,
               code: errorCode.invalid,
             });

@@ -104,6 +104,8 @@ model Reservation {
   @@index([productVariantId])
   @@index([orderId])
   @@index([status])
+  @@index([orderId, status])
+  @@index([productVariantId, status])
 }
 
 model Review {
@@ -151,29 +153,32 @@ model Review {
 // }
 
 model Order {
-  id              Int                @id @default(autoincrement())
-  userId          Int
-  code            String             @unique @db.VarChar(15)
-  totalPrice      Decimal            @db.Decimal(10, 2)
-  status          OrderStatus        @default(PENDING)
-  source          OrderSource        @default(CUSTOMER)
-  customerName    String?            @db.VarChar(100)
-  customerPhone   String?            @db.VarChar(15)
-  customerAddress String?            @db.VarChar(255)
-  customerNotes   String?            @db.VarChar(500)
-  rejectedReason  String?            @db.VarChar(500)
-  cancelledReason String?            @db.VarChar(500)
-  image           String?
-  imagePublicId   String?
-  createdAt       DateTime           @default(now())
-  updatedAt       DateTime           @updatedAt
-  deletedAt       DateTime?
-  paymentStatus   OrderPaymentStatus @default(UNPAID)
-  user            User               @relation(fields: [userId], references: [id])
-  orderItems      OrderItem[]
-  payments        Payment[]
-  refunds         Refund[]
-  reservations    Reservation[]
+  id                        Int                @id @default(autoincrement())
+  userId                    Int
+  code                      String             @unique @db.VarChar(15)
+  totalPrice                Decimal            @db.Decimal(10, 2)
+  status                    OrderStatus        @default(PENDING)
+  source                    OrderSource        @default(CUSTOMER)
+  customerName              String?            @db.VarChar(100)
+  customerPhone             String?            @db.VarChar(15)
+  customerAddress           String?            @db.VarChar(255)
+  customerNotes             String?            @db.VarChar(500)
+  rejectedReason            String?            @db.VarChar(500)
+  cancelledReason           String?            @db.VarChar(500)
+  image                     String?
+  imagePublicId             String?
+  paymentSubmissionDeadline DateTime?
+  createdAt                 DateTime           @default(now())
+  updatedAt                 DateTime           @updatedAt
+  deletedAt                 DateTime?
+  paymentStatus             OrderPaymentStatus @default(UNPAID)
+  user                      User               @relation(fields: [userId], references: [id])
+  orderItems                OrderItem[]
+  payments                  Payment[]
+  refunds                   Refund[]
+  reservations              Reservation[]
+
+  @@index([source, status, paymentSubmissionDeadline])
 }
 
 model OrderItem {
@@ -190,32 +195,68 @@ model OrderItem {
 }
 
 model Payment {
-  id        Int           @id @default(autoincrement())
-  orderId   Int
-  method    PaymentMethod
-  amount    Decimal       @db.Decimal(10, 2)
-  status    PaymentStatus @default(PENDING)
-  reference String?       @db.VarChar(255)
-  note      String?       @db.VarChar(255)
-  paidAt    DateTime?
-  createdAt DateTime      @default(now())
-  updatedAt DateTime      @updatedAt
-  deletedAt DateTime?
-  order     Order         @relation(fields: [orderId], references: [id])
+  id            Int           @id @default(autoincrement())
+  orderId       Int
+  method        PaymentMethod
+  amount        Decimal?      @db.Decimal(10, 2)
+  status        PaymentStatus @default(PENDING)
+  reference     String?       @db.VarChar(255)
+  note          String?       @db.VarChar(255)
+  image         String?
+  imagePublicId String?
+  paidAt        DateTime?
+  voidedAt      DateTime?
+  voidedById    Int?
+  voidReason    String?       @db.VarChar(500)
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+  deletedAt     DateTime?
+  order         Order         @relation(fields: [orderId], references: [id])
+  voidedBy      User?         @relation("PaymentVoidedBy", fields: [voidedById], references: [id])
 
-  @@index([orderId])
+  @@index([orderId, status, deletedAt, createdAt])
+  @@index([voidedById])
 }
 
 model Refund {
-  id        Int          @id @default(autoincrement())
-  orderId   Int
-  amount    Decimal      @db.Decimal(10, 2)
-  reason    String?
-  createdAt DateTime     @default(now())
-  updatedAt DateTime     @updatedAt
-  deletedAt DateTime?
-  status    RefundStatus @default(PENDING)
-  order     Order        @relation(fields: [orderId], references: [id])
+  id            Int          @id @default(autoincrement())
+  orderId       Int
+  amount        Decimal      @db.Decimal(10, 2)
+  reason        String?
+  image         String?
+  imagePublicId String?
+  voidedAt      DateTime?
+  voidedById    Int?
+  voidReason    String?      @db.VarChar(500)
+  createdAt     DateTime     @default(now())
+  updatedAt     DateTime     @updatedAt
+  deletedAt     DateTime?
+  status        RefundStatus @default(PENDING)
+  order         Order        @relation(fields: [orderId], references: [id])
+  voidedBy      User?        @relation("RefundVoidedBy", fields: [voidedById], references: [id])
+
+  @@index([orderId, status, deletedAt, createdAt])
+  @@index([voidedById])
+}
+
+model IdempotencyKey {
+  id           Int               @id @default(autoincrement())
+  key          String            @db.VarChar(255)
+  scope        IdempotencyScope
+  userId       Int?
+  requestHash  String            @db.VarChar(64)
+  status       IdempotencyStatus @default(IN_PROGRESS)
+  resourceType String?           @db.VarChar(100)
+  resourceId   Int?
+  resourceCode String?           @db.VarChar(255)
+  responseJson Json?
+  createdAt    DateTime          @default(now())
+  updatedAt    DateTime          @updatedAt
+  user         User?             @relation(fields: [userId], references: [id])
+
+  @@unique([scope, key])
+  @@index([userId, scope])
+  @@index([status, createdAt])
 }
 
 model Transaction {
@@ -319,12 +360,15 @@ model User {
   updatedAt DateTime  @updatedAt
   deletedAt DateTime?
 
-  orders       Order[]
-  posts        Post[]
-  wishlists    ProductWishlist[]
-  reviews      Review[]
-  transactions Transaction[]
-  inventories  Inventory[]
+  orders          Order[]
+  posts           Post[]
+  wishlists       ProductWishlist[]
+  reviews         Review[]
+  transactions    Transaction[]
+  inventories     Inventory[]
+  idempotencyKeys IdempotencyKey[]
+  paymentVoids    Payment[]         @relation("PaymentVoidedBy")
+  refundVoids     Refund[]          @relation("RefundVoidedBy")
 }
 
 enum Role {
@@ -449,6 +493,16 @@ enum InventoryType {
   ADJUSTMENT_OUT
   RETURN_FROM_CUSTOMER
   RETURN_TO_SUPPLIER
+}
+
+enum IdempotencyScope {
+  ORDER_CREATE
+  PAYMENT_SUBMISSION
+}
+
+enum IdempotencyStatus {
+  IN_PROGRESS
+  COMPLETED
 }
 
 enum AuthProvider {

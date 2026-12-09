@@ -5,6 +5,7 @@ import { cleanupUploadedFiles } from "../utils/file-cleanup";
 type ApplicationError = Error & {
   status?: unknown;
   code?: unknown;
+  details?: unknown;
 };
 
 const isApplicationError = (error: unknown): error is ApplicationError => {
@@ -49,5 +50,9 @@ export const errorHandler: ErrorRequestHandler = async (
       : "Server Error";
   const errorCode = applicationError ? error.code : "Error_Code";
 
-  res.status(status).json({ message, error: errorCode });
+  res.status(status).json({
+    message,
+    error: errorCode,
+    ...(applicationError && error.details !== undefined ? { details: error.details } : {}),
+  });
 };

@@ -154,6 +154,7 @@ export type PlaceOrderParams = {
     quantity: number | string;
   }>;
   userId: number | string;
+  idempotencyKey: string;
   imageFilename?: string;
   imagePublicId?: string | null;
 };

@@ -1,10 +1,8 @@
 import {
-  InventoryType,
   Order,
   OrderPaymentStatus,
   OrderSource,
   OrderStatus,
-  ReservationStatus,
 } from "@prisma/client";
 import { stringify } from "csv-stringify/sync";
 import { errorCode } from "../../config/error-code";
@@ -30,28 +28,14 @@ import {
   requireOrderCode,
 } from "./order.helpers";
 import { IAdminOrderService } from "./order.interface";
-
-const ORDER_STATUS_FLOW: Record<OrderStatus, OrderStatus[]> = {
-  [OrderStatus.PENDING]: [
-    OrderStatus.ACCEPTED,
-    OrderStatus.REJECTED,
-    OrderStatus.CANCELLED,
-  ],
-  [OrderStatus.ACCEPTED]: [
-    OrderStatus.SHIPPED,
-    OrderStatus.CANCELLED,
-    OrderStatus.PENDING,
-  ],
-  [OrderStatus.SHIPPED]: [
-    OrderStatus.DELIVERED,
-    OrderStatus.CANCELLED,
-    OrderStatus.ACCEPTED,
-  ],
-  [OrderStatus.DELIVERED]: [OrderStatus.DONE, OrderStatus.SHIPPED],
-  [OrderStatus.REJECTED]: [OrderStatus.PENDING],
-  [OrderStatus.DONE]: [],
-  [OrderStatus.CANCELLED]: [],
-};
+import {
+  consumeActiveReservations,
+  InsufficientStockError,
+  releaseActiveReservations,
+  reserveOrderInventory,
+  aggregateReservationRequests,
+} from "../inventory/reservation.service";
+import { assertOrderStatusTransition, lockOrderForUpdate } from "./order-locking";
 
 export class AdminOrderService implements IAdminOrderService {
   async listOrders(
@@ -266,38 +250,26 @@ export class AdminOrderService implements IAdminOrderService {
     }
 
     const result = await prisma.$transaction(async (tx) => {
-      let calculatedTotalPrice = 0;
-      const verifiedItems = [];
-
-      const variantIds = items.map((item) => Number(item.itemId));
+      const requestedItems = aggregateReservationRequests(items.map((item) => ({
+        productVariantId: Number(item.itemId),
+        quantity: Number(item.quantity),
+      })));
+      const variantIds = requestedItems.map((item) => item.productVariantId);
       const variants = await tx.productVariant.findMany({
-        where: { id: { in: variantIds } },
+        where: { id: { in: variantIds }, isActive: true, deletedAt: null },
       });
 
       const variantMap = new Map(variants.map((v) => [v.id, v]));
-
-      for (const item of items) {
-        const itemIdNum = Number(item.itemId);
-        const variant = variantMap.get(itemIdNum);
-
-        if (!variant) {
-          throw createError({
-            message: `Product variant not found`,
-            status: 400,
-            code: errorCode.notFound,
-          });
-        }
-
-        const quantityNum = Number(item.quantity);
-        const priceNum = Number(item.price);
-
-        calculatedTotalPrice += priceNum * quantityNum;
-        verifiedItems.push({
-          itemId: itemIdNum,
-          quantity: quantityNum,
-          price: priceNum,
-        });
-      }
+      const verifiedItems = requestedItems.map((item) => {
+        const variant = variantMap.get(item.productVariantId);
+        if (!variant) throw createError({ message: "Product variant not found or inactive.", status: 404, code: errorCode.notFound });
+        return {
+          itemId: item.productVariantId,
+          quantity: item.quantity,
+          price: Number(variant.discount) > 0 ? Number(variant.discount) : Number(variant.price),
+        };
+      });
+      const calculatedTotalPrice = verifiedItems.reduce((sum, item) => sum + item.price * item.quantity, 0);
 
       const order = await tx.order.create({
         data: {
@@ -322,33 +294,29 @@ export class AdminOrderService implements IAdminOrderService {
         include: { orderItems: true },
       });
 
-      for (const item of verifiedItems) {
-        const updated = await tx.productVariant.updateMany({
-          where: {
-            id: item.itemId,
-            stock: { gte: item.quantity },
-          },
-          data: {
-            reserved: { increment: item.quantity },
-          },
-        });
-
-        if (updated.count === 0) {
+      try {
+        await reserveOrderInventory(
+          tx,
+          verifiedItems.map((item) => ({ productVariantId: item.itemId, quantity: item.quantity })),
+          order.id,
+        );
+      } catch (error) {
+        if (error instanceof InsufficientStockError) {
           throw createError({
-            message: `Product variant not found or stock is not enough`,
-            status: 400,
+            message: "Some items no longer have enough available stock.",
+            status: 409,
             code: errorCode.invalid,
+            details: {
+              code: "INSUFFICIENT_STOCK",
+              items: [{
+                productVariantId: error.productVariantId,
+                requestedQuantity: error.requestedQuantity,
+                availableQuantity: error.availableQuantity,
+              }],
+            },
           });
         }
-
-        await tx.reservation.create({
-          data: {
-            productVariantId: item.itemId,
-            orderId: order.id,
-            quantity: item.quantity,
-            status: ReservationStatus.ACTIVE,
-          },
-        });
+        throw error;
       }
 
       return order;
@@ -389,12 +357,9 @@ export class AdminOrderService implements IAdminOrderService {
       newStatus !== undefined && newStatus !== existingOrder.status;
 
     if (isStatusChanged) {
-      const allowedTransitions =
-        ORDER_STATUS_FLOW[existingOrder.status as OrderStatus];
-      if (
-        !allowedTransitions ||
-        !allowedTransitions.includes(newStatus as OrderStatus)
-      ) {
+      try {
+        assertOrderStatusTransition(existingOrder.status, newStatus as OrderStatus);
+      } catch {
         throw createError({
           message: `Status transition from ${existingOrder.status} to ${newStatus} is not allowed.`,
           status: 400,
@@ -504,6 +469,29 @@ export class AdminOrderService implements IAdminOrderService {
     }
 
     const result = await prisma.$transaction(async (tx) => {
+      const current = await lockOrderForUpdate(tx, existingOrder.id);
+      if (!current) {
+        throw createError({ message: "Order not found.", status: 404, code: errorCode.notFound });
+      }
+      if (current.updatedAt.getTime() !== existingOrder.updatedAt.getTime()) {
+        throw createError({
+          message: "Order has changed since it was loaded. Refresh and retry.",
+          status: 409,
+          code: errorCode.invalid,
+        });
+      }
+      if (isStatusChanged) {
+        try {
+          assertOrderStatusTransition(current.status, newStatus as OrderStatus);
+        } catch {
+          throw createError({
+            message: `Status transition from ${current.status} to ${newStatus} is no longer allowed.`,
+            status: 409,
+            code: errorCode.invalid,
+          });
+        }
+      }
+
       const updateData: any = {};
 
       if (isStatusChanged) updateData.status = newStatus;
@@ -523,85 +511,52 @@ export class AdminOrderService implements IAdminOrderService {
       });
 
       if (isItemsChanged) {
-        const orderReservations = await tx.reservation.findMany({
-          where: {
-            orderId: existingOrder.id,
-            status: ReservationStatus.ACTIVE,
-          },
+        await releaseActiveReservations(tx, existingOrder.id);
+        const requestedItems = aggregateReservationRequests(items.map((item) => ({
+          productVariantId: Number(item.itemId),
+          quantity: Number(item.quantity),
+        })));
+        const variantIds = requestedItems.map((item) => item.productVariantId);
+        const variants = await tx.productVariant.findMany({
+          where: { id: { in: variantIds }, isActive: true, deletedAt: null },
         });
+        const variantMap = new Map(variants.map((v) => [v.id, v]));
+        const verifiedItems = requestedItems.map((item) => {
+          const variant = variantMap.get(item.productVariantId);
+          if (!variant) throw createError({ message: `Product variant ${item.productVariantId} not found or inactive.`, status: 404, code: errorCode.notFound });
+          return {
+            productVariantId: item.productVariantId,
+            quantity: item.quantity,
+            price: Number(variant.discount) > 0 ? Number(variant.discount) : Number(variant.price),
+          };
+        });
+        const calculatedTotalPrice = verifiedItems.reduce((sum, item) => sum + item.price * item.quantity, 0);
 
-        for (const reservation of orderReservations) {
-          await tx.productVariant.update({
-            where: { id: reservation.productVariantId },
-            data: { reserved: { decrement: reservation.quantity } },
-          });
+        try {
+          await reserveOrderInventory(tx, verifiedItems, existingOrder.id);
+        } catch (error) {
+          if (error instanceof InsufficientStockError) {
+            throw createError({
+              message: "Some items no longer have enough available stock.",
+              status: 409,
+              code: errorCode.invalid,
+              details: {
+                code: "INSUFFICIENT_STOCK",
+                items: [{
+                  productVariantId: error.productVariantId,
+                  requestedQuantity: error.requestedQuantity,
+                  availableQuantity: error.availableQuantity,
+                }],
+              },
+            });
+          }
+          throw error;
         }
-
-        await tx.reservation.deleteMany({
-          where: {
-            orderId: existingOrder.id,
-            status: ReservationStatus.ACTIVE,
-          },
-        });
 
         await tx.orderItem.deleteMany({ where: { orderId: existingOrder.id } });
-
-        let calculatedTotalPrice = 0;
-        const variantIds = items.map((item) => Number(item.itemId));
-        const variants = await tx.productVariant.findMany({
-          where: { id: { in: variantIds } },
+        await tx.orderItem.createMany({
+          data: verifiedItems.map((item) => ({ orderId: existingOrder.id, ...item })),
         });
-
-        const variantMap = new Map(variants.map((v) => [v.id, v]));
-
-        for (const item of items) {
-          const itemIdNum = Number(item.itemId);
-          const variant = variantMap.get(itemIdNum);
-          if (!variant) {
-            throw createError({
-              message: `Product variant with ID ${item.itemId} not found`,
-              status: 400,
-              code: errorCode.notFound,
-            });
-          }
-
-          const quantityNum = Number(item.quantity);
-          calculatedTotalPrice += Number(item.price) * quantityNum;
-
-          const updated = await tx.productVariant.updateMany({
-            where: {
-              id: itemIdNum,
-              stock: { gte: quantityNum },
-            },
-            data: { reserved: { increment: quantityNum } },
-          });
-
-          if (updated.count === 0) {
-            throw createError({
-              message: `Product variant not found or stock is not enough`,
-              status: 400,
-              code: errorCode.invalid,
-            });
-          }
-
-          await tx.reservation.create({
-            data: {
-              productVariantId: itemIdNum,
-              orderId: existingOrder.id,
-              quantity: quantityNum,
-              status: ReservationStatus.ACTIVE,
-            },
-          });
-
-          await tx.orderItem.create({
-            data: {
-              orderId: existingOrder.id,
-              productVariantId: itemIdNum,
-              quantity: quantityNum,
-              price: item.price,
-            },
-          });
-        }
 
         await tx.order.update({
           where: { id: existingOrder.id },
@@ -611,75 +566,7 @@ export class AdminOrderService implements IAdminOrderService {
 
       if (isStatusChanged) {
         if (newStatus === OrderStatus.DONE) {
-          const activeReservations = await tx.reservation.findMany({
-            where: {
-              orderId: existingOrder.id,
-              status: ReservationStatus.ACTIVE,
-            },
-          });
-
-          const variantIds = activeReservations.map((r) => r.productVariantId);
-          const variants = await tx.productVariant.findMany({
-            where: { id: { in: variantIds } },
-          });
-
-          const variantMap = new Map(variants.map((v) => [v.id, v]));
-
-          for (const reservation of activeReservations) {
-            const variant = variantMap.get(reservation.productVariantId);
-
-            if (!variant || variant.stock <= 0) {
-              throw createError({
-                message: "Invalid product state",
-                status: 400,
-                code: errorCode.invalid,
-              });
-            }
-
-            const avgCost =
-              Number(variant.totalCost) / parseInt(String(variant.stock), 10);
-            const cost = avgCost * parseInt(String(reservation.quantity), 10);
-
-            const updatedVariant = await tx.productVariant.updateMany({
-              where: {
-                id: reservation.productVariantId,
-                stock: { gte: reservation.quantity },
-                reserved: { gte: reservation.quantity },
-              },
-              data: {
-                stock: { decrement: reservation.quantity },
-                reserved: { decrement: reservation.quantity },
-                totalCost: { decrement: cost },
-              },
-            });
-
-            if (updatedVariant.count === 0) {
-              throw createError({
-                message: `Stock mismatch`,
-                status: 400,
-                code: errorCode.invalid,
-              });
-            }
-
-            await tx.inventory.create({
-              data: {
-                productVariantId: reservation.productVariantId,
-                type: InventoryType.SALE,
-                quantity: reservation.quantity,
-                unitCost: avgCost,
-                totalCost: cost,
-                createdById: existingOrder.userId,
-              },
-            });
-          }
-
-          await tx.reservation.updateMany({
-            where: {
-              orderId: existingOrder.id,
-              status: ReservationStatus.ACTIVE,
-            },
-            data: { status: ReservationStatus.CONSUMED },
-          });
+          await consumeActiveReservations(tx, existingOrder.id, existingOrder.userId);
 
           if (existingOrder.source === OrderSource.CUSTOMER) {
             await recalculateUserPoints(existingOrder.userId);
@@ -688,63 +575,35 @@ export class AdminOrderService implements IAdminOrderService {
           newStatus === OrderStatus.REJECTED ||
           newStatus === OrderStatus.CANCELLED
         ) {
-          const activeReservations = await tx.reservation.findMany({
-            where: {
-              orderId: existingOrder.id,
-              status: ReservationStatus.ACTIVE,
-            },
-          });
-
-          await tx.reservation.updateMany({
-            where: {
-              orderId: existingOrder.id,
-              status: ReservationStatus.ACTIVE,
-            },
-            data: { status: ReservationStatus.RELEASED },
-          });
-
-          for (const reservation of activeReservations) {
-            await tx.productVariant.update({
-              where: { id: reservation.productVariantId },
-              data: {
-                reserved: { decrement: reservation.quantity },
-              },
-            });
-          }
+          await releaseActiveReservations(tx, existingOrder.id);
         } else if (
           existingOrder.status === OrderStatus.REJECTED &&
           newStatus === OrderStatus.PENDING
         ) {
-          const releasedReservations = await tx.reservation.findMany({
-            where: {
-              orderId: existingOrder.id,
-              status: ReservationStatus.RELEASED,
-            },
-          });
-
-          for (const reservation of releasedReservations) {
-            const updated = await tx.productVariant.updateMany({
-              where: {
-                id: reservation.productVariantId,
-                stock: { gte: reservation.quantity },
-              },
-              data: {
-                reserved: { increment: reservation.quantity },
-              },
-            });
-
-            if (updated.count === 0) {
+          const existingItems = await tx.orderItem.findMany({ where: { orderId: existingOrder.id } });
+          try {
+            await reserveOrderInventory(
+              tx,
+              existingItems.map((item) => ({ productVariantId: item.productVariantId, quantity: item.quantity })),
+              existingOrder.id,
+            );
+          } catch (error) {
+            if (error instanceof InsufficientStockError) {
               throw createError({
-                message: `Cannot return order to PENDING. Product variant stock is no longer sufficient.`,
-                status: 400,
+                message: "Some order items no longer have enough available stock.",
+                status: 409,
                 code: errorCode.invalid,
+                details: {
+                  code: "INSUFFICIENT_STOCK",
+                  items: [{
+                    productVariantId: error.productVariantId,
+                    requestedQuantity: error.requestedQuantity,
+                    availableQuantity: error.availableQuantity,
+                  }],
+                },
               });
             }
-
-            await tx.reservation.update({
-              where: { id: reservation.id },
-              data: { status: ReservationStatus.ACTIVE },
-            });
+            throw error;
           }
         }
       }

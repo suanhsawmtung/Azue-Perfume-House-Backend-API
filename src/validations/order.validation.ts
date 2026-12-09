@@ -43,13 +43,13 @@ const orderValidation = [
           item.itemId > 0 &&
           typeof item.quantity === "number" &&
           item.quantity > 0 &&
-          typeof item.price === "number" &&
-          item.price >= 0
+          (item.price === undefined ||
+            (typeof item.price === "number" && item.price >= 0))
         );
       });
     })
     .withMessage(
-      "Each item must have itemId (positive integer), quantity (positive integer), price (non-negative number).",
+      "Each item must have itemId (positive integer) and quantity (positive integer). Price is ignored and may be omitted.",
     ),
 ];
 

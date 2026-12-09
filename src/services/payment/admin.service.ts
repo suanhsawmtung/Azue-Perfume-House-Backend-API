@@ -292,6 +292,14 @@ export class AdminPaymentService implements IAdminPaymentService {
       });
     }
 
+    if (existing.amount === null) {
+      throw createError({
+        message: "A successful payment must have a verified amount.",
+        status: 400,
+        code: errorCode.invalid,
+      });
+    }
+
     await prisma.$transaction(async (tx) => {
       await tx.payment.update({
         where: { id },
@@ -302,7 +310,7 @@ export class AdminPaymentService implements IAdminPaymentService {
         data: {
           type: TransactionType.REVERSAL,
           direction: TransactionDirection.OUT,
-          amount: existing.amount,
+          amount: existing.amount ?? 0,
           source: `Payment Reversal: Order: ${existing.order.code}`,
           reference: existing.reference,
           note: `Voided payment ${existing.id}`,
@@ -368,6 +376,14 @@ export class AdminPaymentService implements IAdminPaymentService {
       });
     }
 
+    if (status === PaymentStatus.SUCCESS && existing.amount === null) {
+      throw createError({
+        message: "A verified amount is required before approving a payment.",
+        status: 400,
+        code: errorCode.invalid,
+      });
+    }
+
     const payment = await prisma.$transaction(async (tx) => {
       const updatedPayment = await tx.payment.update({
         where: { id },
@@ -379,7 +395,7 @@ export class AdminPaymentService implements IAdminPaymentService {
           data: {
             type: TransactionType.PAYMENT,
             direction: TransactionDirection.IN,
-            amount: existing.amount,
+            amount: existing.amount ?? 0,
             source: `Order: ${existing.order.code}`,
             reference: existing.reference,
             note: existing.note,
