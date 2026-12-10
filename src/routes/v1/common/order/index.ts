@@ -3,6 +3,7 @@ import {
   cancelMyOrder,
   listMyOrders,
   placeOrder,
+  submitPayment,
 } from "../../../../controllers/common/order.controller";
 import { isAuthenticated } from "../../../../middlewares/ensure-authenticated";
 import { handleValidationError } from "../../../../middlewares/error-handler";
@@ -10,6 +11,7 @@ import {
   handleMulterError,
   uploadOrderImage,
 } from "../../../../middlewares/file-upload";
+import { paymentIdempotencyPreCheck } from "../../../../middlewares/payment-idempotency-precheck";
 import { parseJsonFields } from "../../../../middlewares/parse-json-fields";
 import { normalLimiter } from "../../../../middlewares/rate-limiter";
 import {
@@ -40,6 +42,16 @@ router.post(
   placeOrderValidation,
   handleValidationError,
   placeOrder,
+);
+
+router.post(
+  "/:code/payments",
+  isAuthenticated,
+  normalLimiter,
+  paymentIdempotencyPreCheck,
+  uploadOrderImage,
+  handleMulterError,
+  submitPayment,
 );
 
 export default router;
