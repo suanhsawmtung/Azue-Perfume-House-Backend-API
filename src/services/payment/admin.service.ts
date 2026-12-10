@@ -21,12 +21,17 @@ import {
   calculateOrderPaymentStatus,
   findOrderRecordByCode,
 } from "../order/order.helpers";
+import { lockOrderForUpdate } from "../order/order-locking";
 import {
   buildPaymentWhereClause,
   findPaymentById,
   parsePaymentQueryParams,
   updatePaymentRecord,
 } from "./payment.helpers";
+import {
+  getOrderFinancialTotals,
+  recalculateOrderPaymentStatus,
+} from "./financial.helpers";
 import { IAdminPaymentService } from "./payment.interface";
 
 export class AdminPaymentService implements IAdminPaymentService {
@@ -258,8 +263,8 @@ export class AdminPaymentService implements IAdminPaymentService {
     };
   }
 
-  async approvePayment(id: number): Promise<ServiceResponseT<Payment>> {
-    return this.verifyPaymentInternal(id, PaymentStatus.SUCCESS);
+  async approvePayment(id: number, amount?: number): Promise<ServiceResponseT<Payment>> {
+    return this.verifyPaymentInternal(id, PaymentStatus.SUCCESS, amount);
   }
 
   async rejectPayment(id: number): Promise<ServiceResponseT<Payment>> {
@@ -358,7 +363,9 @@ export class AdminPaymentService implements IAdminPaymentService {
   private async verifyPaymentInternal(
     id: number,
     status: PaymentStatus,
+    amount?: number,
   ): Promise<ServiceResponseT<Payment>> {
+    // Load payment outside the transaction only to identify its order for locking.
     const existing = await findPaymentById(id);
     if (!existing) {
       throw createError({
@@ -368,72 +375,121 @@ export class AdminPaymentService implements IAdminPaymentService {
       });
     }
 
-    if (existing.status !== PaymentStatus.PENDING) {
-      throw createError({
-        message: "Only PENDING payments can be verified.",
-        status: 400,
-        code: errorCode.invalid,
-      });
-    }
+    const verifiedAmount = amount !== undefined ? Number(amount) : undefined;
 
-    if (status === PaymentStatus.SUCCESS && existing.amount === null) {
-      throw createError({
-        message: "A verified amount is required before approving a payment.",
-        status: 400,
-        code: errorCode.invalid,
-      });
+    // Validate amount before the transaction for approval (input validation, no DB dependency).
+    if (status === PaymentStatus.SUCCESS) {
+      if (!verifiedAmount || !Number.isFinite(verifiedAmount) || verifiedAmount <= 0) {
+        throw createError({
+          message: "A verified amount is required before approving a payment.",
+          status: 400,
+          code: errorCode.invalid,
+        });
+      }
     }
 
     const payment = await prisma.$transaction(async (tx) => {
-      const updatedPayment = await tx.payment.update({
+      // Lock the order row to serialize with customer edit/delete and other admin operations.
+      const lockedOrder = await lockOrderForUpdate(tx, existing.orderId);
+      if (!lockedOrder) {
+        throw createError({
+          message: "Order not found.",
+          status: 404,
+          code: errorCode.notFound,
+        });
+      }
+
+      // Re-read the payment inside the transaction under the order lock.
+      const currentPayment = await tx.payment.findUnique({
         where: { id },
-        data: { status },
       });
+      if (!currentPayment || currentPayment.deletedAt !== null) {
+        throw createError({
+          message: "Payment not found.",
+          status: 404,
+          code: errorCode.notFound,
+        });
+      }
+      if (currentPayment.orderId !== existing.orderId) {
+        throw createError({
+          message: "Payment does not belong to the expected order.",
+          status: 400,
+          code: errorCode.invalid,
+        });
+      }
+      if (currentPayment.status !== PaymentStatus.PENDING) {
+        throw createError({
+          message: "Only PENDING payments can be verified.",
+          status: 400,
+          code: errorCode.invalid,
+        });
+      }
 
       if (status === PaymentStatus.SUCCESS) {
+        // Calculate remaining payable balance using fresh database state inside the transaction.
+        const totals = await getOrderFinancialTotals(tx, existing.orderId);
+        const orderTotalPrice = Number(lockedOrder.totalPrice);
+        const remainingBalance = orderTotalPrice - totals.approvedPaymentsTotal;
+
+        if (verifiedAmount! > remainingBalance) {
+          throw createError({
+            message: `Approved amount exceeds remaining balance of ${remainingBalance}.`,
+            status: 400,
+            code: errorCode.invalid,
+          });
+        }
+
+        // Conditional transition: only PENDING -> SUCCESS.
+        const updatedCount = await tx.payment.updateMany({
+          where: { id: currentPayment.id, status: PaymentStatus.PENDING, deletedAt: null },
+          data: { status: PaymentStatus.SUCCESS, amount: verifiedAmount! },
+        });
+        if (updatedCount.count !== 1) {
+          throw createError({
+            message: "Payment is no longer pending.",
+            status: 409,
+            code: errorCode.invalid,
+          });
+        }
+
+        // Create exactly one ledger entry inside the same transaction.
         await tx.transaction.create({
           data: {
             type: TransactionType.PAYMENT,
             direction: TransactionDirection.IN,
-            amount: existing.amount ?? 0,
+            amount: verifiedAmount!,
             source: `Order: ${existing.order.code}`,
-            reference: existing.reference,
-            note: existing.note,
+            reference: currentPayment.reference,
+            note: currentPayment.note,
           },
         });
 
-        const [totalPaid, totalRefunded] = await Promise.all([
-          tx.payment.aggregate({
-            where: {
-              orderId: existing.orderId,
-              status: PaymentStatus.SUCCESS,
-              deletedAt: null,
-            },
-            _sum: { amount: true },
-          }),
-          tx.refund.aggregate({
-            where: {
-              orderId: existing.orderId,
-              status: RefundStatus.SUCCESS,
-              deletedAt: null,
-            },
-            _sum: { amount: true },
-          }),
-        ]);
-
-        const newStatus = calculateOrderPaymentStatus(
-          Number(existing.order.totalPrice),
-          Number(totalPaid._sum.amount || 0),
-          Number(totalRefunded._sum.amount || 0),
-        );
-
-        await tx.order.update({
-          where: { id: existing.orderId },
-          data: { paymentStatus: newStatus },
+        // Recalculate order payment status using updated database state.
+        await recalculateOrderPaymentStatus(tx, existing.orderId, orderTotalPrice);
+      } else {
+        // Conditional transition: only PENDING -> FAILED.
+        const updatedCount = await tx.payment.updateMany({
+          where: { id: currentPayment.id, status: PaymentStatus.PENDING, deletedAt: null },
+          data: { status: PaymentStatus.FAILED },
         });
+        if (updatedCount.count !== 1) {
+          throw createError({
+            message: "Payment is no longer pending.",
+            status: 409,
+            code: errorCode.invalid,
+          });
+        }
       }
 
-      return updatedPayment;
+      const updated = await tx.payment.findUnique({ where: { id } });
+      if (!updated) {
+        throw createError({
+          message: "Payment not found after update.",
+          status: 500,
+          code: errorCode.invalid,
+        });
+      }
+      return updated;
     });
 
     return {

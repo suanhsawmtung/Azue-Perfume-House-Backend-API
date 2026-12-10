@@ -7,7 +7,7 @@ export interface IAdminPaymentService {
   getPaymentDetail(id: number): Promise<ServiceResponseT<ListPaymentT>>;
   createPayment(params: CreatePaymentParams): Promise<ServiceResponseT<Payment>>;
   updatePayment(id: number, params: UpdatePaymentParams): Promise<ServiceResponseT<Payment>>;
-  approvePayment(id: number): Promise<ServiceResponseT<Payment>>;
+  approvePayment(id: number, amount?: number): Promise<ServiceResponseT<Payment>>;
   rejectPayment(id: number): Promise<ServiceResponseT<Payment>>;
   voidPayment(id: number): Promise<ServiceResponseT<null>>;
 }

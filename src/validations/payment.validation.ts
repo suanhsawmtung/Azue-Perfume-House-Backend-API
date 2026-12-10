@@ -56,4 +56,8 @@ export const verifyPaymentValidation = [
     .withMessage("Status is required.")
     .isIn(["SUCCESS", "FAILED"])
     .withMessage("Status must be one of: SUCCESS, FAILED."),
+  body("amount")
+    .optional()
+    .isFloat({ gt: 0 })
+    .withMessage("Amount must be a positive number."),
 ];

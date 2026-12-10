@@ -108,7 +108,7 @@ export const verifyPayment = async (
 ) => {
   try {
     const id = Number(req.params.id);
-    const { status } = req.body;
+    const { status, amount } = req.body;
 
     if (isNaN(id)) {
       throw createError({
@@ -120,7 +120,7 @@ export const verifyPayment = async (
 
     let result;
     if (status === "SUCCESS") {
-      result = await adminPaymentService.approvePayment(id);
+      result = await adminPaymentService.approvePayment(id, Number(amount));
     } else if (status === "FAILED") {
       result = await adminPaymentService.rejectPayment(id);
     } else {
