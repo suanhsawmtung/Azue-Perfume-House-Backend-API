@@ -1,6 +1,8 @@
 import express, { Router } from "express";
 import {
   cancelMyOrder,
+  deleteMyPayment,
+  editMyPayment,
   listMyOrders,
   placeOrder,
   submitPayment,
@@ -52,6 +54,22 @@ router.post(
   uploadOrderImage,
   handleMulterError,
   submitPayment,
+);
+
+router.patch(
+  "/:code/payments",
+  isAuthenticated,
+  normalLimiter,
+  uploadOrderImage,
+  handleMulterError,
+  editMyPayment,
+);
+
+router.delete(
+  "/:code/payments",
+  isAuthenticated,
+  normalLimiter,
+  deleteMyPayment,
 );
 
 export default router;

@@ -1,4 +1,4 @@
-import { IdempotencyScope, IdempotencyStatus, Payment, PaymentMethod, PaymentStatus, Prisma } from "@prisma/client";
+import { IdempotencyScope, IdempotencyStatus, OrderSource, OrderStatus, Payment, PaymentMethod, PaymentStatus, Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 import { errorCode } from "../../config/error-code";
 import { createError } from "../../utils/common";
@@ -20,6 +20,19 @@ export type SubmitCustomerPaymentParams = {
   imagePublicId: string | null;
   note?: string | null;
   idempotencyKey: string;
+};
+
+export type EditCustomerPaymentParams = {
+  orderCode: string;
+  userId: number;
+  image: string | null;
+  imagePublicId: string | null;
+  note?: string | null;
+};
+
+export type DeleteCustomerPaymentParams = {
+  orderCode: string;
+  userId: number;
 };
 
 export class CustomerPaymentService {
@@ -125,5 +138,132 @@ export class CustomerPaymentService {
     });
 
     return { success: true, data: result, message: "Payment submitted successfully." };
+  }
+
+  async editCustomerPayment(
+    params: EditCustomerPaymentParams,
+  ): Promise<ServiceResponseT<Payment>> {
+    const { orderCode, userId, image, imagePublicId, note } = params;
+
+    if (!image) {
+      throw createError({ message: "Payment screenshot is required.", status: 400, code: errorCode.invalid });
+    }
+
+    const order = await findOrderRecordByCode(orderCode);
+    if (!order || order.userId !== userId) {
+      throw createError({ message: "Order not found.", status: 404, code: errorCode.notFound });
+    }
+
+    let oldImageIdentifier: string | null = null;
+    let updatedPayment: Payment;
+
+    const result = await prisma.$transaction(async (tx) => {
+      const lockedOrder = await lockOrderForUpdate(tx, order.id);
+      if (!lockedOrder) throw createError({ message: "Order not found.", status: 404, code: errorCode.notFound });
+
+      if (lockedOrder.userId !== userId) throw createError({ message: "Order not found.", status: 404, code: errorCode.notFound });
+
+      if (lockedOrder.source !== OrderSource.CUSTOMER) {
+        throw createError({ message: "Order is not eligible for payment edit.", status: 400, code: errorCode.invalid });
+      }
+      if (lockedOrder.status !== OrderStatus.PENDING && lockedOrder.status !== OrderStatus.ACCEPTED) {
+        throw createError({ message: "Order is not eligible for payment edit.", status: 400, code: errorCode.invalid });
+      }
+
+      const payment = await tx.payment.findFirst({
+        where: { orderId: lockedOrder.id, deletedAt: null },
+      });
+      if (!payment) {
+        throw createError({ message: "Payment not found.", status: 404, code: errorCode.notFound });
+      }
+      if (payment.status !== PaymentStatus.PENDING) {
+        throw createError({ message: "Only PENDING payments can be edited.", status: 400, code: errorCode.invalid });
+      }
+
+      oldImageIdentifier = payment.imagePublicId ?? payment.image ?? null;
+
+      updatedPayment = await tx.payment.update({
+        where: { id: payment.id },
+        data: {
+          image,
+          imagePublicId: imagePublicId ?? null,
+          note: note ?? null,
+        },
+      });
+
+      return updatedPayment;
+    });
+
+    // Delete the old image only after the transaction commits successfully.
+    const newIdentifier = imagePublicId ?? image ?? null;
+    if (oldImageIdentifier && oldImageIdentifier !== newIdentifier) {
+      try {
+        await new StorageService().deleteFile(oldImageIdentifier, "order");
+      } catch (error) {
+        console.warn("Old payment image cleanup failed:", error);
+      }
+    }
+
+    return { success: true, data: result, message: "Payment updated successfully." };
+  }
+
+  async deleteCustomerPayment(
+    params: DeleteCustomerPaymentParams,
+  ): Promise<ServiceResponseT<null>> {
+    const { orderCode, userId } = params;
+
+    const order = await findOrderRecordByCode(orderCode);
+    if (!order || order.userId !== userId) {
+      throw createError({ message: "Order not found.", status: 404, code: errorCode.notFound });
+    }
+
+    let imageIdentifier: string | null = null;
+
+    const result = await prisma.$transaction(async (tx) => {
+      const lockedOrder = await lockOrderForUpdate(tx, order.id);
+      if (!lockedOrder) throw createError({ message: "Order not found.", status: 404, code: errorCode.notFound });
+
+      if (lockedOrder.userId !== userId) throw createError({ message: "Order not found.", status: 404, code: errorCode.notFound });
+
+      const deadlineRows = await tx.$queryRaw<{ now: Date; deadline: Date | null }[]>`
+        SELECT NOW() as "now", "paymentSubmissionDeadline" as "deadline"
+        FROM "Order" WHERE "id" = ${lockedOrder.id}
+      `;
+      const now = deadlineRows[0]?.now ?? new Date();
+      const deadline = deadlineRows[0]?.deadline ?? null;
+      if (!deadline || now > deadline) {
+        throw createError({ message: "Payment deletion deadline has passed.", status: 400, code: errorCode.invalid });
+      }
+
+      const payment = await tx.payment.findFirst({
+        where: { orderId: lockedOrder.id, deletedAt: null },
+      });
+      if (!payment) {
+        throw createError({ message: "Payment not found.", status: 404, code: errorCode.notFound });
+      }
+      if (payment.status !== PaymentStatus.PENDING) {
+        throw createError({ message: "Only PENDING payments can be deleted.", status: 400, code: errorCode.invalid });
+      }
+
+      imageIdentifier = payment.imagePublicId ?? payment.image ?? null;
+
+      await tx.payment.update({
+        where: { id: payment.id },
+        data: { deletedAt: new Date() },
+      });
+
+      return payment;
+    });
+
+    // Delete the image only after the transaction commits successfully.
+    if (imageIdentifier) {
+      try {
+        await new StorageService().deleteFile(imageIdentifier, "order");
+      } catch (error) {
+        console.warn("Payment image cleanup failed:", error);
+      }
+    }
+
+    return { success: true, data: null, message: "Payment deleted successfully." };
   }
 }
