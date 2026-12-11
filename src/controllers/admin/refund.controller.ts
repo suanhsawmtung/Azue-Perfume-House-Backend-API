@@ -48,7 +48,15 @@ export const createRefund = async (
   next: NextFunction
 ) => {
   try {
-    const result = await adminRefundService.createRefund(req.body);
+    const createdById = req.userId;
+    if (!createdById) {
+      throw createError({
+        message: "Authenticated admin ID is required.",
+        status: 401,
+        code: errorCode.unauthenticated,
+      });
+    }
+    const result = await adminRefundService.createRefund(req.body, createdById);
     return res.status(201).json(result);
   } catch (error: any) {
     next(error);

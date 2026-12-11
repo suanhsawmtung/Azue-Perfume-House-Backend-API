@@ -20,6 +20,11 @@ import {
   calculateOrderPaymentStatus,
   findOrderRecordByCode,
 } from "../order/order.helpers";
+import { lockOrderForUpdate } from "../order/order-locking";
+import {
+  getOrderFinancialTotals,
+  recalculateOrderPaymentStatus,
+} from "../payment/financial.helpers";
 import {
   buildRefundWhereClause,
   findRefundById,
@@ -95,8 +100,30 @@ export class AdminRefundService implements IAdminRefundService {
 
   async createRefund(
     params: CreateRefundParams,
+    createdById: number,
   ): Promise<ServiceResponseT<Refund>> {
     const { orderCode, amount, reason } = params;
+
+    // Normalize the amount exactly once (express-validator allows numeric
+    // strings such as "40" and "40.50"). Reject null/undefined before conversion.
+    if (amount === null || amount === undefined) {
+      throw createError({
+        message: "Amount must be a positive number.",
+        status: 400,
+        code: errorCode.invalid,
+      });
+    }
+
+    const normalizedAmount = Number(amount);
+
+    // Validate the normalized value.
+    if (!Number.isFinite(normalizedAmount) || normalizedAmount <= 0) {
+      throw createError({
+        message: "Amount must be a positive number.",
+        status: 400,
+        code: errorCode.invalid,
+      });
+    }
 
     const order = await findOrderRecordByCode(orderCode);
 
@@ -108,89 +135,81 @@ export class AdminRefundService implements IAdminRefundService {
       });
     }
 
-    const [totalPaidAggregate, totalRefundedAggregate] = await Promise.all([
-      prisma.payment.aggregate({
-        where: {
-          orderId: order.id,
-          status: PaymentStatus.SUCCESS,
-          deletedAt: null,
-        },
-        _sum: {
-          amount: true,
-        },
-      }),
-      prisma.refund.aggregate({
-        where: {
-          orderId: order.id,
-          status: RefundStatus.SUCCESS,
-          deletedAt: null,
-        },
-        _sum: {
-          amount: true,
-        },
-      }),
-    ]);
-
-    const totalPaidAmount = Number(totalPaidAggregate._sum.amount || 0);
-
-    if (totalPaidAmount === 0) {
-      throw createError({
-        message: `No successful payments found for this order. Cannot create a refund.`,
-        status: 400,
-        code: errorCode.invalid,
-      });
-    }
-
-    const totalRefundedAmount = Number(totalRefundedAggregate._sum.amount || 0);
-    const remainingRefundableBalance = totalPaidAmount - totalRefundedAmount;
-
-    if (remainingRefundableBalance <= 0) {
-      throw createError({
-        message: `Already fully refunded for this order.`,
-        status: 400,
-        code: errorCode.invalid,
-      });
-    }
-
-    if (Number(amount) > remainingRefundableBalance) {
-      throw createError({
-        message: `The requested refund amount exceeds the remaining refundable balance of ${remainingRefundableBalance}.`,
-        status: 400,
-        code: errorCode.invalid,
-      });
-    }
-
     const refund = await prisma.$transaction(async (tx) => {
+      // Acquire the order lock before any balance-related decision.
+      const lockedOrder = await lockOrderForUpdate(tx, order.id);
+      if (!lockedOrder) {
+        throw createError({
+          message: "Order not found or already deleted.",
+          status: 404,
+          code: errorCode.notFound,
+        });
+      }
+
+      // Re-read the order after acquiring the lock (fresh totalPrice).
+      const freshOrder = await tx.order.findUnique({
+        where: { id: order.id },
+      });
+      if (!freshOrder) {
+        throw createError({
+          message: "Order not found or already deleted.",
+          status: 404,
+          code: errorCode.notFound,
+        });
+      }
+
+      // Re-read all relevant financial totals inside the transaction.
+      const totals = await getOrderFinancialTotals(tx, order.id);
+
+      // Calculate the refundable balance from fresh database state.
+      const remainingRefundableBalance =
+        totals.approvedPaymentsTotal - totals.successfulRefundsTotal;
+
+      // Validate the refund amount against that balance.
+      if (remainingRefundableBalance <= 0) {
+        throw createError({
+          message: "Already fully refunded for this order.",
+          status: 400,
+          code: errorCode.invalid,
+        });
+      }
+
+      if (normalizedAmount > remainingRefundableBalance) {
+        throw createError({
+          message: `The requested refund amount exceeds the remaining refundable balance of ${remainingRefundableBalance}.`,
+          status: 400,
+          code: errorCode.invalid,
+        });
+      }
+
+      // Create the Refund with status: SUCCESS (preserving current API behavior).
       const newRefund = await tx.refund.create({
         data: {
           order: { connect: { id: order.id } },
-          amount,
+          amount: normalizedAmount,
           reason: reason ?? null,
           status: RefundStatus.SUCCESS,
         },
       });
 
+      // Create the corresponding REFUND / OUT Transaction.
       await tx.transaction.create({
         data: {
           type: TransactionType.REFUND,
           direction: TransactionDirection.OUT,
-          amount: amount,
+          amount: normalizedAmount,
           source: `Order: ${order.code}`,
           note: reason ?? null,
+          createdById,
         },
       });
 
-      const newTotalRefundedAmount = totalRefundedAmount + Number(amount);
-      const newStatus = calculateOrderPaymentStatus(
-        Number(order.totalPrice),
-        totalPaidAmount,
-        newTotalRefundedAmount,
+      // Recalculate Order.paymentStatus using fresh transaction state.
+      await recalculateOrderPaymentStatus(
+        tx,
+        order.id,
+        Number(freshOrder.totalPrice),
       );
-
-      await tx.order.update({
-        where: { id: order.id },
-        data: { paymentStatus: newStatus },
-      });
 
       return newRefund;
     });

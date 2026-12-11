@@ -9,7 +9,7 @@ export const createRefundValidation = [
   body("amount")
     .notEmpty()
     .withMessage("Amount is required.")
-    .isFloat({ min: 0 })
+    .isFloat({ gt: 0 })
     .withMessage("Amount must be a positive number."),
   body("reason")
     .optional()
