@@ -25,3 +25,12 @@ export const updateRefundValidation = [
     .isLength({ max: 500 })
     .withMessage("Reason must be at most 500 characters."),
 ];
+
+export const voidRefundValidation = [
+  body("voidReason")
+    .notEmpty()
+    .withMessage("Void reason is required.")
+    .trim()
+    .isLength({ min: 1, max: 500 })
+    .withMessage("Void reason must be between 1 and 500 characters."),
+];

@@ -24,6 +24,11 @@ export interface UpdateRefundParams {
   reason?: string;
 }
 
+export interface VoidRefundParams {
+  voidReason: string;
+  voidById: number;
+}
+
 export type ListRefundT = Refund & {
   order: {
     id: number;

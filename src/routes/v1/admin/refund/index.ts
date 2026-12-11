@@ -13,6 +13,7 @@ import { handleValidationError } from "../../../../middlewares/error-handler";
 import {
   createRefundValidation,
   updateRefundValidation,
+  voidRefundValidation,
 } from "../../../../validations/refund.validation";
 
 const router: Router = express.Router();
@@ -52,7 +53,9 @@ router.patch(
 router.patch(
   "/:id/void", 
   isAuthenticated, 
-  permit(true, Role.ADMIN), 
+  permit(true, Role.ADMIN),
+  voidRefundValidation,
+  handleValidationError,
   voidRefund
 );
 

@@ -18,10 +18,18 @@ jest.mock("../../../src/services/payment/financial.helpers", () => ({
   getOrderFinancialTotals: jest.fn(),
   recalculateOrderPaymentStatus: jest.fn(),
 }));
+jest.mock("../../../src/services/refund/refund.helpers", () => ({
+  findRefundByIdWithOrder: jest.fn(),
+  findRefundById: jest.fn(),
+  buildRefundWhereClause: jest.fn(),
+  parseRefundQueryParams: jest.fn(),
+  updateRefundRecord: jest.fn(),
+}));
 
 import { prisma } from "../../../src/lib/prisma";
 import { findOrderRecordByCode } from "../../../src/services/order/order.helpers";
 import { lockOrderForUpdate } from "../../../src/services/order/order-locking";
+import { findRefundByIdWithOrder } from "../../../src/services/refund/refund.helpers";
 import {
   getOrderFinancialTotals,
   recalculateOrderPaymentStatus,
@@ -74,6 +82,8 @@ const buildTx = () => ({
   },
   refund: {
     create: jest.fn().mockResolvedValue(buildRefund(50)),
+    findUnique: jest.fn(),
+    updateMany: jest.fn().mockResolvedValue({ count: 1 }),
   },
   transaction: {
     create: jest.fn().mockResolvedValue({ id: 201 }),
@@ -91,6 +101,14 @@ beforeEach(() => {
     async (callback: any) => callback(tx)
   );
   (findOrderRecordByCode as jest.Mock).mockResolvedValue(order);
+  (findRefundByIdWithOrder as jest.Mock).mockResolvedValue({
+    id: 101,
+    orderId,
+    amount: 40,
+    status: RefundStatus.SUCCESS,
+    deletedAt: null,
+    order: { id: orderId, code: orderCode, totalPrice, status: "ACCEPTED" },
+  });
   (lockOrderForUpdate as jest.Mock).mockResolvedValue(lockedOrder);
   (getOrderFinancialTotals as jest.Mock).mockResolvedValue({
     approvedPaymentsTotal: 100,
@@ -408,5 +426,201 @@ describe("AdminRefundService.createRefund", () => {
       expect(refundInput.order).toEqual({ connect: { id: orderId } });
       expect(refundInput.paymentId).toBeUndefined();
     });
+  });
+});
+
+describe("AdminRefundService.deleteRefund (void)", () => {
+  const refundId = 101;
+  const voidReason = "Incorrect refund amount";
+
+  const makeSuccessRefund = (overrides: Record<string, unknown> = {}) => ({
+    id: refundId,
+    orderId,
+    amount: 40,
+    reason: "Partial refund",
+    status: RefundStatus.SUCCESS,
+    deletedAt: null,
+    voidedAt: null,
+    voidedById: null,
+    voidReason: null,
+    ...overrides,
+  });
+
+  const setupSuccessTx = (refundOverrides: Record<string, unknown> = {}) => {
+    tx.refund.findUnique.mockResolvedValue(makeSuccessRefund(refundOverrides));
+  };
+
+  it("voids a SUCCESS refund, writes audit fields, creates one REVERSAL/IN ledger entry, and recalculates payment status", async () => {
+    setupSuccessTx();
+
+    const result = await service.deleteRefund(refundId, {
+      voidReason,
+      voidById: adminId,
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.data).toBeNull();
+    expect(result.message).toBe("Refund deleted/voided successfully.");
+
+    // Conditional update with VOIDED + audit fields (data nested under .data)
+    expect(tx.refund.updateMany).toHaveBeenCalledTimes(1);
+    const updateArg = tx.refund.updateMany.mock.calls[0][0];
+    expect(updateArg.where).toEqual({
+      id: refundId,
+      status: RefundStatus.SUCCESS,
+      deletedAt: null,
+    });
+    expect(updateArg.data.status).toBe(RefundStatus.VOIDED);
+    expect(updateArg.data.voidedAt).toBeInstanceOf(Date);
+    expect(updateArg.data.voidedById).toBe(adminId);
+    expect(updateArg.data.voidReason).toBe(voidReason);
+
+    // Exactly one REVERSAL / IN ledger entry with original amount + createdById
+    expect(tx.transaction.create).toHaveBeenCalledTimes(1);
+    const ledgerInput = tx.transaction.create.mock.calls[0][0].data;
+    expect(ledgerInput.type).toBe(TransactionType.REVERSAL);
+    expect(ledgerInput.direction).toBe(TransactionDirection.IN);
+    expect(ledgerInput.amount).toBe(40);
+    expect(ledgerInput.source).toBe(`Refund Reversal: Order: ${orderCode}`);
+    expect(ledgerInput.createdById).toBe(adminId);
+
+    // Payment status recalculated with fresh locked total
+    expect(recalculateOrderPaymentStatus).toHaveBeenCalledTimes(1);
+    expect(recalculateOrderPaymentStatus).toHaveBeenCalledWith(
+      tx,
+      orderId,
+      totalPrice
+    );
+  });
+
+  it.each([RefundStatus.PENDING, RefundStatus.FAILED, RefundStatus.VOIDED])(
+    "rejects voiding a %s refund and creates no reversal",
+    async (status) => {
+      setupSuccessTx({ status });
+
+      await expect(
+        service.deleteRefund(refundId, { voidReason, voidById: adminId })
+      ).rejects.toMatchObject({ status: 400 });
+
+      expect(tx.refund.updateMany).not.toHaveBeenCalled();
+      expect(tx.transaction.create).not.toHaveBeenCalled();
+    }
+  );
+
+  it("returns 404 when the refund does not exist", async () => {
+    (findRefundByIdWithOrder as jest.Mock).mockResolvedValue(null);
+
+    await expect(
+      service.deleteRefund(refundId, { voidReason, voidById: adminId })
+    ).rejects.toMatchObject({ status: 404 });
+
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it("returns 404 when the refund is deleted after lookup", async () => {
+    setupSuccessTx({ deletedAt: new Date() });
+
+    await expect(
+      service.deleteRefund(refundId, { voidReason, voidById: adminId })
+    ).rejects.toMatchObject({ status: 404 });
+
+    expect(tx.transaction.create).not.toHaveBeenCalled();
+  });
+
+  it("rejects when the refund belongs to a different order than locked", async () => {
+    setupSuccessTx({ orderId: 999 });
+
+    await expect(
+      service.deleteRefund(refundId, { voidReason, voidById: adminId })
+    ).rejects.toMatchObject({ status: 400 });
+
+    expect(tx.transaction.create).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["null", null],
+    ["zero", 0],
+    ["negative", -10],
+    ["NaN", NaN],
+    ["Infinity", Infinity],
+  ])("rejects void when original refund amount is %s and creates no reversal", async (_label, amount) => {
+    setupSuccessTx({ amount });
+
+    await expect(
+      service.deleteRefund(refundId, { voidReason, voidById: adminId })
+    ).rejects.toMatchObject({ status: 400 });
+
+    expect(tx.refund.updateMany).not.toHaveBeenCalled();
+    expect(tx.transaction.create).not.toHaveBeenCalled();
+  });
+
+  it("creates no reversal and returns 409 when the conditional update matches zero rows", async () => {
+    setupSuccessTx();
+    tx.refund.updateMany.mockResolvedValue({ count: 0 });
+
+    await expect(
+      service.deleteRefund(refundId, { voidReason, voidById: adminId })
+    ).rejects.toMatchObject({ status: 409 });
+
+    expect(tx.transaction.create).not.toHaveBeenCalled();
+    expect(recalculateOrderPaymentStatus).not.toHaveBeenCalled();
+  });
+
+  it("does not create a duplicate reversal on a repeated void attempt", async () => {
+    setupSuccessTx();
+
+    await service.deleteRefund(refundId, { voidReason, voidById: adminId });
+    expect(tx.transaction.create).toHaveBeenCalledTimes(1);
+
+    // Second attempt: refund is now VOIDED, so the status guard rejects it.
+    tx.refund.findUnique.mockResolvedValue(
+      makeSuccessRefund({ status: RefundStatus.VOIDED })
+    );
+
+    await expect(
+      service.deleteRefund(refundId, { voidReason, voidById: adminId })
+    ).rejects.toMatchObject({ status: 400 });
+
+    // No duplicate reversal entry.
+    expect(tx.transaction.create).toHaveBeenCalledTimes(1);
+    expect(tx.refund.updateMany).toHaveBeenCalledTimes(1);
+  });
+
+  it("rolls back if reversal ledger creation fails", async () => {
+    setupSuccessTx();
+    tx.transaction.create.mockRejectedValue(new Error("ledger failure"));
+
+    await expect(
+      service.deleteRefund(refundId, { voidReason, voidById: adminId })
+    ).rejects.toThrow("ledger failure");
+
+    expect(tx.refund.updateMany).toHaveBeenCalledTimes(1);
+    expect(recalculateOrderPaymentStatus).not.toHaveBeenCalled();
+  });
+
+  it("rolls back if payment-status recalculation fails", async () => {
+    setupSuccessTx();
+    (recalculateOrderPaymentStatus as jest.Mock).mockRejectedValue(
+      new Error("recalc failure")
+    );
+
+    await expect(
+      service.deleteRefund(refundId, { voidReason, voidById: adminId })
+    ).rejects.toThrow("recalc failure");
+
+    expect(tx.refund.updateMany).toHaveBeenCalledTimes(1);
+    expect(tx.transaction.create).toHaveBeenCalledTimes(1);
+  });
+
+  it("acquires the order lock before status and financial decisions", async () => {
+    setupSuccessTx();
+
+    await service.deleteRefund(refundId, { voidReason, voidById: adminId });
+
+    expect(lockOrderForUpdate).toHaveBeenCalledTimes(1);
+    expect(lockOrderForUpdate).toHaveBeenCalledWith(tx, orderId);
+    const lockOrder = lockOrderForUpdate.mock.invocationCallOrder[0];
+    const findUniqueOrder = tx.refund.findUnique.mock.invocationCallOrder[0];
+    expect(lockOrder).toBeLessThan(findUniqueOrder);
   });
 });

@@ -92,6 +92,15 @@ export const voidRefund = async (
   next: NextFunction
 ) => {
   try {
+    const { userId } = req;
+    if (!userId) {
+      throw createError({
+        message: "Unauthenticated.",
+        status: 401,
+        code: errorCode.unauthenticated,
+      });
+    }
+
     const id = Number(req.params.id);
 
     if (isNaN(id)) {
@@ -102,7 +111,10 @@ export const voidRefund = async (
       });
     }
 
-    const result = await adminRefundService.deleteRefund(id);
+    const result = await adminRefundService.deleteRefund(id, {
+      voidReason: req.body.voidReason,
+      voidById: userId,
+    });
     return res.status(200).json(result);
   } catch (error: any) {
     next(error);

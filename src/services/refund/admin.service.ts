@@ -1,5 +1,4 @@
 import {
-  PaymentStatus,
   Refund,
   RefundStatus,
   TransactionDirection,
@@ -14,12 +13,10 @@ import {
   ListRefundsParams,
   ListRefundT,
   UpdateRefundParams,
+  VoidRefundParams,
 } from "../../types/refund";
 import { createError } from "../../utils/common";
-import {
-  calculateOrderPaymentStatus,
-  findOrderRecordByCode,
-} from "../order/order.helpers";
+import { findOrderRecordByCode } from "../order/order.helpers";
 import { lockOrderForUpdate } from "../order/order-locking";
 import {
   getOrderFinancialTotals,
@@ -247,7 +244,12 @@ export class AdminRefundService implements IAdminRefundService {
     };
   }
 
-  async deleteRefund(id: number): Promise<ServiceResponseT<null>> {
+  async deleteRefund(
+    id: number,
+    params: VoidRefundParams,
+  ): Promise<ServiceResponseT<null>> {
+    const { voidReason, voidById } = params;
+
     const existing = await findRefundByIdWithOrder(id);
     if (!existing) {
       throw createError({
@@ -257,59 +259,100 @@ export class AdminRefundService implements IAdminRefundService {
       });
     }
 
-    if (existing.status === RefundStatus.VOIDED) {
-      throw createError({
-        message: "This refund is already voided.",
-        status: 400,
-        code: errorCode.invalid,
-      });
-    }
-
     await prisma.$transaction(async (tx) => {
-      await tx.refund.update({
-        where: { id },
-        data: { status: RefundStatus.VOIDED },
-      });
+      // Acquire the order lock before any status or financial decision.
+      const lockedOrder = await lockOrderForUpdate(tx, existing.orderId);
+      if (!lockedOrder) {
+        throw createError({
+          message: "Order not found.",
+          status: 404,
+          code: errorCode.notFound,
+        });
+      }
 
+      // Re-read the refund inside the transaction after acquiring the lock.
+      const currentRefund = await tx.refund.findUnique({
+        where: { id },
+      });
+      if (!currentRefund || currentRefund.deletedAt !== null) {
+        throw createError({
+          message: "Refund not found.",
+          status: 404,
+          code: errorCode.notFound,
+        });
+      }
+      if (currentRefund.orderId !== existing.orderId) {
+        throw createError({
+          message: "Refund does not belong to the expected order.",
+          status: 400,
+          code: errorCode.invalid,
+        });
+      }
+      if (currentRefund.status !== RefundStatus.SUCCESS) {
+        throw createError({
+          message: "Only SUCCESS refunds can be voided.",
+          status: 400,
+          code: errorCode.invalid,
+        });
+      }
+
+      // Validate the original refund amount. Never silently replace an
+      // invalid amount with zero.
+      const originalAmount = Number(currentRefund.amount);
+      if (
+        currentRefund.amount === null ||
+        !Number.isFinite(originalAmount) ||
+        originalAmount <= 0
+      ) {
+        throw createError({
+          message: "A successful refund must have a valid positive amount.",
+          status: 400,
+          code: errorCode.invalid,
+        });
+      }
+
+      // Conditional update prevents concurrent void requests from creating
+      // duplicate reversals.
+      const updatedCount = await tx.refund.updateMany({
+        where: {
+          id: currentRefund.id,
+          status: RefundStatus.SUCCESS,
+          deletedAt: null,
+        },
+        data: {
+          status: RefundStatus.VOIDED,
+          voidedAt: new Date(),
+          voidedById: voidById,
+          voidReason,
+        },
+      });
+      if (updatedCount.count !== 1) {
+        throw createError({
+          message: "Refund is no longer voidable.",
+          status: 409,
+          code: errorCode.invalid,
+        });
+      }
+
+      // Exactly one reversal ledger entry, linked to the same order.
       await tx.transaction.create({
         data: {
           type: TransactionType.REVERSAL,
           direction: TransactionDirection.IN,
-          amount: existing.amount,
+          amount: originalAmount,
           source: `Refund Reversal: Order: ${existing.order.code}`,
-          note: `Voided refund ${existing.id}`,
+          note: `Voided refund ${currentRefund.id}`,
+          createdById: voidById,
         },
       });
 
-      const [totalPaid, totalRefunded] = await Promise.all([
-        tx.payment.aggregate({
-          where: {
-            orderId: existing.orderId,
-            status: PaymentStatus.SUCCESS,
-            deletedAt: null,
-          },
-          _sum: { amount: true },
-        }),
-        tx.refund.aggregate({
-          where: {
-            orderId: existing.orderId,
-            status: RefundStatus.SUCCESS,
-            deletedAt: null,
-          },
-          _sum: { amount: true },
-        }),
-      ]);
-
-      const newStatus = calculateOrderPaymentStatus(
-        Number(existing.order.totalPrice),
-        Number(totalPaid._sum.amount || 0),
-        Number(totalRefunded._sum.amount || 0),
+      // Recalculate Order.paymentStatus using fresh transaction state and
+      // the fresh order total from the locked row.
+      await recalculateOrderPaymentStatus(
+        tx,
+        existing.orderId,
+        Number(lockedOrder.totalPrice),
       );
-
-      await tx.order.update({
-        where: { id: existing.orderId },
-        data: { paymentStatus: newStatus },
-      });
     });
 
     return {
