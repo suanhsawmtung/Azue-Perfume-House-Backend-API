@@ -23,6 +23,7 @@ export interface CreatePaymentParams {
   reference?: string | undefined;
   note?: string | undefined;
   paidAt?: Date | undefined;
+  createdById: number;
 }
 
 export interface UpdatePaymentParams {
@@ -30,6 +31,11 @@ export interface UpdatePaymentParams {
   note?: string | undefined;
   paidAt?: Date | undefined;
   method?: PaymentMethod | undefined;
+}
+
+export interface VoidPaymentParams {
+  voidReason: string;
+  voidById: number;
 }
 
 export type ListPaymentT = Payment & {

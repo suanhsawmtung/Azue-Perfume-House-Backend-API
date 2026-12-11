@@ -15,7 +15,7 @@ export const createPaymentValidation = [
   body("amount")
     .notEmpty()
     .withMessage("Amount is required.")
-    .isFloat({ min: 0 })
+    .isFloat({ gt: 0 })
     .withMessage("Amount must be a positive number."),
   body("reference")
     .optional()
@@ -60,4 +60,13 @@ export const verifyPaymentValidation = [
     .optional()
     .isFloat({ gt: 0 })
     .withMessage("Amount must be a positive number."),
+];
+
+export const voidPaymentValidation = [
+  body("voidReason")
+    .notEmpty()
+    .withMessage("Void reason is required.")
+    .trim()
+    .isLength({ min: 1, max: 500 })
+    .withMessage("Void reason must be between 1 and 500 characters."),
 ];

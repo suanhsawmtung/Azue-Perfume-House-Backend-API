@@ -15,6 +15,7 @@ import {
   ListPaymentsParams,
   ListPaymentT,
   UpdatePaymentParams,
+  VoidPaymentParams,
 } from "../../types/payment";
 import { createError } from "../../utils/common";
 import {
@@ -103,7 +104,7 @@ export class AdminPaymentService implements IAdminPaymentService {
   async createPayment(
     params: CreatePaymentParams,
   ): Promise<ServiceResponseT<Payment>> {
-    const { orderCode, method, amount, reference, note, paidAt } = params;
+    const { orderCode, method, amount, reference, note, paidAt, createdById } = params;
 
     const order = await findOrderRecordByCode(orderCode);
 
@@ -115,72 +116,77 @@ export class AdminPaymentService implements IAdminPaymentService {
       });
     }
 
-    const [pendingPaymentCount, totalPaidAggregate, totalRefundedAggregate] =
-      await Promise.all([
-        prisma.payment.count({
-          where: {
-            orderId: order.id,
-            status: PaymentStatus.PENDING,
-            deletedAt: null,
-          },
-        }),
-        prisma.payment.aggregate({
-          where: {
-            orderId: order.id,
-            status: PaymentStatus.SUCCESS,
-            deletedAt: null,
-          },
-          _sum: {
-            amount: true,
-          },
-        }),
-        prisma.refund.aggregate({
-          where: {
-            orderId: order.id,
-            status: RefundStatus.SUCCESS,
-            deletedAt: null,
-          },
-          _sum: {
-            amount: true,
-          },
-        }),
-      ]);
+    const verifiedAmount = Number(amount);
 
-    if (pendingPaymentCount > 0) {
+    if (!Number.isFinite(verifiedAmount) || verifiedAmount <= 0) {
       throw createError({
-        message: "There is a pending payment for this order.",
+        message: "Amount must be a positive number.",
         status: 400,
         code: errorCode.invalid,
       });
     }
-
-    const totalPaidAmount = Number(totalPaidAggregate._sum.amount || 0);
-    const remainingBalance = Number(order.totalPrice) - totalPaidAmount;
-
-    if (remainingBalance <= 0) {
-      throw createError({
-        message: `Already paid for this order completely.`,
-        status: 400,
-        code: errorCode.invalid,
-      });
-    }
-
-    if (Number(amount) > remainingBalance) {
-      throw createError({
-        message: `Requested payment exceeds remaining balance of ${remainingBalance}.`,
-        status: 400,
-        code: errorCode.invalid,
-      });
-    }
-
-    const totalRefundedAmount = Number(totalRefundedAggregate._sum.amount || 0);
 
     const payment = await prisma.$transaction(async (tx) => {
+      const lockedOrder = await lockOrderForUpdate(tx, order.id);
+      if (!lockedOrder) {
+        throw createError({
+          message: "Order not found.",
+          status: 404,
+          code: errorCode.notFound,
+        });
+      }
+
+      const currentOrder = await tx.order.findUnique({
+        where: { id: order.id },
+      });
+      if (!currentOrder) {
+        throw createError({
+          message: "Order not found.",
+          status: 404,
+          code: errorCode.notFound,
+        });
+      }
+
+      const pendingPaymentCount = await tx.payment.count({
+        where: {
+          orderId: currentOrder.id,
+          status: PaymentStatus.PENDING,
+          deletedAt: null,
+        },
+      });
+      if (pendingPaymentCount > 0) {
+        throw createError({
+          message: "There is a pending payment for this order.",
+          status: 400,
+          code: errorCode.invalid,
+        });
+      }
+
+      const totals = await getOrderFinancialTotals(tx, currentOrder.id);
+      const orderTotalPrice = Number(currentOrder.totalPrice);
+      const remainingBalance = orderTotalPrice - totals.approvedPaymentsTotal;
+
+      if (remainingBalance <= 0) {
+        throw createError({
+          message: "Already paid for this order completely.",
+          status: 400,
+          code: errorCode.invalid,
+        });
+      }
+
+      if (verifiedAmount > remainingBalance) {
+        throw createError({
+          message: `Requested payment exceeds remaining balance of ${remainingBalance}.`,
+          status: 400,
+          code: errorCode.invalid,
+        });
+      }
+
       const newPayment = await tx.payment.create({
         data: {
-          order: { connect: { id: order.id } },
+          order: { connect: { id: currentOrder.id } },
           method,
-          amount,
+          amount: verifiedAmount,
           status: PaymentStatus.SUCCESS,
           reference: reference ?? null,
           note: note ?? null,
@@ -192,24 +198,15 @@ export class AdminPaymentService implements IAdminPaymentService {
         data: {
           type: TransactionType.PAYMENT,
           direction: TransactionDirection.IN,
-          amount: amount,
-          source: `Order: ${order.code}`,
+          amount: verifiedAmount,
+          source: `Order: ${currentOrder.code}`,
           reference: reference ?? null,
           note: note ?? null,
+          createdById,
         },
       });
 
-      const newTotalPaidAmount = totalPaidAmount + Number(amount);
-      const newStatus = calculateOrderPaymentStatus(
-        Number(order.totalPrice),
-        newTotalPaidAmount,
-        totalRefundedAmount,
-      );
-
-      await tx.order.update({
-        where: { id: order.id },
-        data: { paymentStatus: newStatus },
-      });
+      await recalculateOrderPaymentStatus(tx, currentOrder.id, orderTotalPrice);
 
       return newPayment;
     });
@@ -271,7 +268,12 @@ export class AdminPaymentService implements IAdminPaymentService {
     return this.verifyPaymentInternal(id, PaymentStatus.FAILED);
   }
 
-  async voidPayment(id: number): Promise<ServiceResponseT<null>> {
+  async voidPayment(
+    id: number,
+    params: VoidPaymentParams,
+  ): Promise<ServiceResponseT<null>> {
+    const { voidReason, voidById } = params;
+
     const existing = await findPaymentById(id);
     if (!existing) {
       throw createError({
@@ -281,76 +283,102 @@ export class AdminPaymentService implements IAdminPaymentService {
       });
     }
 
-    if (existing.status === PaymentStatus.VOIDED) {
-      throw createError({
-        message: "This payment is already voided.",
-        status: 400,
-        code: errorCode.invalid,
-      });
-    }
+    const payment = await prisma.$transaction(async (tx) => {
+      const lockedOrder = await lockOrderForUpdate(tx, existing.orderId);
+      if (!lockedOrder) {
+        throw createError({
+          message: "Order not found.",
+          status: 404,
+          code: errorCode.notFound,
+        });
+      }
 
-    if (existing.status !== PaymentStatus.SUCCESS) {
-      throw createError({
-        message: "Only SUCCESS payments can be voided.",
-        status: 400,
-        code: errorCode.invalid,
-      });
-    }
-
-    if (existing.amount === null) {
-      throw createError({
-        message: "A successful payment must have a verified amount.",
-        status: 400,
-        code: errorCode.invalid,
-      });
-    }
-
-    await prisma.$transaction(async (tx) => {
-      await tx.payment.update({
+      const currentPayment = await tx.payment.findUnique({
         where: { id },
-        data: { status: PaymentStatus.VOIDED },
       });
+      if (!currentPayment || currentPayment.deletedAt !== null) {
+        throw createError({
+          message: "Payment not found.",
+          status: 404,
+          code: errorCode.notFound,
+        });
+      }
+      if (currentPayment.orderId !== existing.orderId) {
+        throw createError({
+          message: "Payment does not belong to the expected order.",
+          status: 400,
+          code: errorCode.invalid,
+        });
+      }
+      if (currentPayment.status !== PaymentStatus.SUCCESS) {
+        throw createError({
+          message: "Only SUCCESS payments can be voided.",
+          status: 400,
+          code: errorCode.invalid,
+        });
+      }
+
+      const originalAmount = Number(currentPayment.amount);
+      if (
+        currentPayment.amount === null ||
+        !Number.isFinite(originalAmount) ||
+        originalAmount <= 0
+      ) {
+        throw createError({
+          message: "A successful payment must have a valid positive amount.",
+          status: 400,
+          code: errorCode.invalid,
+        });
+      }
+
+      const updatedCount = await tx.payment.updateMany({
+        where: {
+          id: currentPayment.id,
+          status: PaymentStatus.SUCCESS,
+          deletedAt: null,
+        },
+        data: {
+          status: PaymentStatus.VOIDED,
+          voidedAt: new Date(),
+          voidedById: voidById,
+          voidReason,
+        },
+      });
+      if (updatedCount.count !== 1) {
+        throw createError({
+          message: "Payment is no longer voidable.",
+          status: 409,
+          code: errorCode.invalid,
+        });
+      }
 
       await tx.transaction.create({
         data: {
           type: TransactionType.REVERSAL,
           direction: TransactionDirection.OUT,
-          amount: existing.amount ?? 0,
+          amount: originalAmount,
           source: `Payment Reversal: Order: ${existing.order.code}`,
-          reference: existing.reference,
-          note: `Voided payment ${existing.id}`,
+          reference: currentPayment.reference,
+          note: `Voided payment ${currentPayment.id}`,
+          createdById: voidById,
         },
       });
 
-      const [totalPaid, totalRefunded] = await Promise.all([
-        tx.payment.aggregate({
-          where: {
-            orderId: existing.orderId,
-            status: PaymentStatus.SUCCESS,
-            deletedAt: null,
-          },
-          _sum: { amount: true },
-        }),
-        tx.refund.aggregate({
-          where: {
-            orderId: existing.orderId,
-            status: RefundStatus.SUCCESS,
-            deletedAt: null,
-          },
-          _sum: { amount: true },
-        }),
-      ]);
-
-      const newStatus = calculateOrderPaymentStatus(
-        Number(existing.order.totalPrice),
-        Number(totalPaid._sum.amount || 0),
-        Number(totalRefunded._sum.amount || 0),
+      await recalculateOrderPaymentStatus(
+        tx,
+        existing.orderId,
+        Number(lockedOrder.totalPrice),
       );
 
-      await tx.order.update({
-        where: { id: existing.orderId },
-        data: { paymentStatus: newStatus },
-      });
+      const updated = await tx.payment.findUnique({ where: { id } });
+      if (!updated) {
+        throw createError({
+          message: "Payment not found after update.",
+          status: 500,
+          code: errorCode.invalid,
+        });
+      }
+      return updated;
     });
 
     return {

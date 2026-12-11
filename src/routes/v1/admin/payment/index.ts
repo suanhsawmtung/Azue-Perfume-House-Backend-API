@@ -14,7 +14,8 @@ import { handleValidationError } from "../../../../middlewares/error-handler";
 import {
   createPaymentValidation,
   updatePaymentValidation,
-  verifyPaymentValidation
+  verifyPaymentValidation,
+  voidPaymentValidation,
 } from "../../../../validations/payment.validation";
 
 const router: Router = express.Router();
@@ -55,6 +56,8 @@ router.patch(
   "/:id/void",
   isAuthenticated,
   permit(true, Role.ADMIN),
+  voidPaymentValidation,
+  handleValidationError,
   voidPayment
 );
 
