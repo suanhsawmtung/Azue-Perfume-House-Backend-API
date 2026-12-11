@@ -37,6 +37,7 @@ import {
   hashIdempotencyPayload,
 } from "../idempotency/idempotency.service";
 import { IdempotencyScope, IdempotencyStatus } from "@prisma/client";
+import { enqueueOrderExpiration } from "../../jobs/order-expiration.queue";
 import { lockOrderForUpdate } from "./order-locking";
 
 export class OrderService implements IOrderService {
@@ -368,6 +369,12 @@ export class OrderService implements IOrderService {
       if (!existingKey) throw error;
       result = await loadIdempotentOrder(existingKey);
     }
+
+    // Post-commit (best effort): schedule delayed expiration. The helper is
+    // a no-op without a deadline, dedupes via deterministic jobId on
+    // idempotent replays, and never throws — Cron reconciliation (Stage 5.3)
+    // recovers any missed enqueue.
+    await enqueueOrderExpiration(result);
 
     return {
       success: true,
