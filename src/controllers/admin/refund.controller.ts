@@ -27,7 +27,7 @@ export const getRefundDetail = async (
   try {
     const id = Number(req.params.id);
 
-    if (isNaN(id)) {
+    if (!Number.isInteger(id) || id <= 0) {
       throw createError({
         message: "Valid Refund ID is required.",
         status: 400,
@@ -71,7 +71,7 @@ export const updateRefund = async (
   try {
     const id = Number(req.params.id);
 
-    if (isNaN(id)) {
+    if (!Number.isInteger(id) || id <= 0) {
       throw createError({
         message: "Valid Refund ID is required.",
         status: 400,
@@ -103,7 +103,7 @@ export const voidRefund = async (
 
     const id = Number(req.params.id);
 
-    if (isNaN(id)) {
+    if (!Number.isInteger(id) || id <= 0) {
       throw createError({
         message: "Valid Refund ID is required.",
         status: 400,
