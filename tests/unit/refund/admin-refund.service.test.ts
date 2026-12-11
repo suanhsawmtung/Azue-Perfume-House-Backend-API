@@ -185,6 +185,21 @@ describe("AdminRefundService.createRefund", () => {
       expect(tx.refund.create).not.toHaveBeenCalled();
     });
 
+    it("rejects when multiple successful refunds would cumulatively exceed approved payments", async () => {
+      // Approved 100, already refunded 80 → remaining 20. New refund of 30 exceeds it.
+      (getOrderFinancialTotals as jest.Mock).mockResolvedValue({
+        approvedPaymentsTotal: 100,
+        successfulRefundsTotal: 80,
+      });
+      await expect(
+        service.createRefund(
+          { orderCode, amount: 30, reason: "test" },
+          adminId
+        )
+      ).rejects.toMatchObject({ status: 400 });
+      expect(tx.refund.create).not.toHaveBeenCalled();
+    });
+
     it("returns 404 when order does not exist", async () => {
       (findOrderRecordByCode as jest.Mock).mockResolvedValue(null);
       await expect(
