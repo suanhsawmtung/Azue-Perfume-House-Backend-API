@@ -166,9 +166,18 @@ describe("order expiration queue", () => {
         maxRetriesPerRequest: null,
       });
       expect(QueueCtor).toHaveBeenCalledTimes(1);
-      expect(QueueCtor).toHaveBeenCalledWith("order-expiration", {
-        connection: expect.objectContaining({ on: expect.any(Function) }),
-      });
+      expect(QueueCtor).toHaveBeenCalledWith(
+        "order-expiration",
+        expect.objectContaining({
+          connection: expect.objectContaining({ on: expect.any(Function) }),
+          defaultJobOptions: {
+            attempts: 5,
+            backoff: { type: "exponential", delay: 5000 },
+            removeOnComplete: { count: 1000 },
+            removeOnFail: false,
+          },
+        }),
+      );
       expect(getOrderExpirationQueue()).toBe(getOrderExpirationQueue());
     });
   });

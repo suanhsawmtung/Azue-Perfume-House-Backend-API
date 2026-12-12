@@ -37,7 +37,18 @@ export const getOrderExpirationQueue =
     if (!queue) {
       queue = new Queue<OrderExpirationJobData>(
         ORDER_EXPIRATION_QUEUE_NAME,
-        { connection: getConnection() },
+        {
+          connection: getConnection(),
+          // Bounded retries with exponential backoff; failed jobs are
+          // retained for inspection. The processor is idempotent, so
+          // retries and duplicate deliveries are safe.
+          defaultJobOptions: {
+            attempts: 5,
+            backoff: { type: "exponential", delay: 5000 },
+            removeOnComplete: { count: 1000 },
+            removeOnFail: false,
+          },
+        },
       );
     }
     return queue;
