@@ -10,7 +10,6 @@ import swaggerUi from "swagger-ui-express";
 import { env } from "./config/env";
 import passport from "./config/passport";
 import { swaggerSpec } from "./docs/swagger";
-import { startCronJobs } from "./jobs";
 import { isMaintenanceMode } from "./middlewares/ensure-not-in-maintenance";
 import { errorHandler } from "./middlewares/global-error-handler";
 import routes from "./routes";
@@ -95,5 +94,3 @@ app.use("/user", express.static(path.resolve("uploads/images/user")));
 app.use(isMaintenanceMode).use(routes);
 
 app.use(errorHandler);
-
-startCronJobs();

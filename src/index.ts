@@ -1,6 +1,7 @@
 import "dotenv/config";
 import { app } from "./app";
 import { env } from "./config/env";
+import { startCronJobs, stopCronJobs } from "./jobs";
 import { closeOrderExpirationQueue } from "./jobs/order-expiration.queue";
 import {
   closeOrderExpirationWorker,
@@ -29,8 +30,10 @@ const gracefulShutdown = async (signal: string, exitCode = 0) => {
         activeServer.close(() => resolve());
       });
     }
-    // Shutdown order: Worker (and its connection) → Queue (and its
-    // connection) → shared node-redis singleton, last.
+    // Shutdown order: Cron (stopped first; waits for any in-progress
+    // reconciliation pass) → Worker (and its connection) → Queue (and
+    // its connection) → shared node-redis singleton, last.
+    await stopCronJobs();
     await closeOrderExpirationWorker();
     await closeOrderExpirationQueue();
     if (redisClient.isOpen) {
@@ -69,6 +72,12 @@ const startServer = async () => {
     if (isShuttingDown) {
       return;
     }
+
+    // Cron activation happens only now that shared Redis and the
+    // expiration Worker are ready — importing the app registers the
+    // schedules but starts nothing. If binding then fails, the catch
+    // below stops cron again through gracefulShutdown.
+    startCronJobs();
 
     server = app.listen(PORT, () => {
       console.log(`Your express server is listening at port:${PORT}`);
