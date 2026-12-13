@@ -46,6 +46,12 @@ const loadAll = (): LoadedModules => {
   return { ...workerModule, WorkerCtor, RedisCtor };
 };
 
+const flushTicks = async (times = 10) => {
+  for (let i = 0; i < times; i += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+};
+
 const orderId = 31;
 
 const makeJob = (data: unknown) => ({ data }) as any;
@@ -182,6 +188,115 @@ describe("order expiration worker", () => {
       const worker = await startOrderExpirationWorker();
       expect(worker).toBeDefined();
       expect(WorkerCtor).toHaveBeenCalledTimes(2);
+    });
+
+    it("does not start a new Worker while failed-start cleanup is still running", async () => {
+      const { startOrderExpirationWorker, WorkerCtor, RedisCtor } = loadAll();
+      const readinessError = new Error("redis connection refused");
+      mockWaitUntilReady.mockRejectedValueOnce(readinessError);
+
+      // Pause the failed attempt's cleanup inside worker.close().
+      let releaseWorkerClose: () => void = () => undefined;
+      mockWorkerClose.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            releaseWorkerClose = resolve;
+          }),
+      );
+
+      const firstStart = startOrderExpirationWorker();
+      const firstRejection = expect(firstStart).rejects.toBe(readinessError);
+
+      // Readiness fails and cleanup is now paused in worker.close().
+      await flushTicks();
+      expect(mockWorkerClose).toHaveBeenCalledTimes(1);
+      expect(WorkerCtor).toHaveBeenCalledTimes(1);
+      expect(RedisCtor).toHaveBeenCalledTimes(1);
+
+      // A concurrent startup during cleanup must join the in-flight
+      // attempt — it may not construct a Worker or touch resources yet.
+      const concurrentStart = startOrderExpirationWorker();
+      expect(concurrentStart).toBe(firstStart);
+      await flushTicks();
+      expect(WorkerCtor).toHaveBeenCalledTimes(1);
+      expect(RedisCtor).toHaveBeenCalledTimes(1);
+      expect(mockDisconnect).not.toHaveBeenCalled();
+
+      // Release cleanup; both callers observe the same failure.
+      releaseWorkerClose();
+      await firstRejection;
+      await expect(concurrentStart).rejects.toBe(readinessError);
+
+      // Retry now succeeds with a fresh Worker/connection. The old
+      // cleanup disconnected exactly one (old) connection — ordered
+      // before the new connection was created — so the active Worker
+      // is untouched and exactly one Worker remains open.
+      const retryWorker = await startOrderExpirationWorker();
+      expect(retryWorker).toBeDefined();
+      expect(WorkerCtor).toHaveBeenCalledTimes(2);
+      expect(RedisCtor).toHaveBeenCalledTimes(2);
+      expect(mockWorkerClose).toHaveBeenCalledTimes(1);
+      expect(mockDisconnect).toHaveBeenCalledTimes(1);
+      expect(mockDisconnect.mock.invocationCallOrder[0]).toBeLessThan(
+        RedisCtor.mock.invocationCallOrder[1],
+      );
+    });
+
+    it("queues a start requested while shutdown is pending behind teardown", async () => {
+      const {
+        startOrderExpirationWorker,
+        closeOrderExpirationWorker,
+        WorkerCtor,
+        RedisCtor,
+      } = loadAll();
+
+      const firstStartPromise = startOrderExpirationWorker();
+      const firstWorker = await firstStartPromise;
+      expect(WorkerCtor).toHaveBeenCalledTimes(1);
+
+      // Pause the shutdown inside worker.close().
+      let releaseWorkerClose: () => void = () => undefined;
+      mockWorkerClose.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            releaseWorkerClose = resolve;
+          }),
+      );
+
+      const closing = closeOrderExpirationWorker();
+
+      // Requested synchronously after close() — i.e. while the shutdown
+      // is still queued, before its task executes. The stale cached
+      // promise must not be returned.
+      const restartStart = startOrderExpirationWorker();
+      expect(restartStart).not.toBe(firstStartPromise);
+
+      // A second start in the same window dedupes onto the fresh attempt.
+      expect(startOrderExpirationWorker()).toBe(restartStart);
+
+      // Shutdown reaches the paused close; no new Worker/connection yet.
+      await flushTicks();
+      expect(mockWorkerClose).toHaveBeenCalledTimes(1);
+      expect(WorkerCtor).toHaveBeenCalledTimes(1);
+      expect(RedisCtor).toHaveBeenCalledTimes(1);
+      expect(mockDisconnect).not.toHaveBeenCalled();
+
+      // Release shutdown: the queued start initializes a fresh Worker
+      // and connection, and the old teardown (exactly one disconnect,
+      // ordered before the new connection) cannot touch them.
+      releaseWorkerClose();
+      await closing;
+
+      const secondWorker = await restartStart;
+      expect(secondWorker).toBeDefined();
+      expect(secondWorker).not.toBe(firstWorker);
+      expect(WorkerCtor).toHaveBeenCalledTimes(2);
+      expect(RedisCtor).toHaveBeenCalledTimes(2);
+      expect(mockWorkerClose).toHaveBeenCalledTimes(1);
+      expect(mockDisconnect).toHaveBeenCalledTimes(1);
+      expect(mockDisconnect.mock.invocationCallOrder[0]).toBeLessThan(
+        RedisCtor.mock.invocationCallOrder[1],
+      );
     });
 
     it("handles Worker-level error events without throwing", async () => {

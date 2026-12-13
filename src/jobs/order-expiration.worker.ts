@@ -10,6 +10,62 @@ import {
 let connection: Redis | null = null;
 let worker: Worker<OrderExpirationJobData> | null = null;
 let startPromise: Promise<Worker<OrderExpirationJobData>> | null = null;
+/** Incremented per startup attempt; lets shutdown avoid clearing the
+ *  cached promise of a newer attempt requested after it. */
+let attemptSequence = 0;
+/** Attempt sequence of the cached `startPromise`. */
+let startPromiseSequence = 0;
+/** Shutdowns requested but not yet finished (incremented synchronously
+ *  at close() call time, before the queued teardown executes). */
+let shutdownsPending = 0;
+/** Attempt sequence targeted by the most recent shutdown request. A
+ *  cached startup at or below this sequence is stale: its Worker is
+ *  about to be torn down, so new starts must queue a fresh attempt
+ *  behind the teardown instead of returning the cached promise. */
+let lastShutdownRequestSequence = -1;
+
+/**
+ * Serializes every startup/teardown step through one promise chain.
+ * A new startup attempt therefore cannot begin until a previous failed
+ * attempt's cleanup has completely finished, and no task ever awaits a
+ * task enqueued behind itself (teardown inside a failed attempt runs
+ * directly on captured instances, never through this queue).
+ */
+let lifecycleChain: Promise<void> = Promise.resolve();
+
+const enqueueLifecycle = <T>(task: () => Promise<T>): Promise<T> => {
+  const result = lifecycleChain.then(task, task);
+  lifecycleChain = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  return result;
+};
+
+/** Closes exactly the given instances — never whatever is current later. */
+const teardownWorker = async (
+  workerToClose: Worker<OrderExpirationJobData> | null,
+  connectionToClose: Redis | null,
+): Promise<void> => {
+  if (workerToClose) {
+    try {
+      await workerToClose.close();
+    } catch (error) {
+      console.error("Failed to close order expiration worker:", error);
+    }
+  }
+
+  if (connectionToClose) {
+    try {
+      connectionToClose.disconnect();
+    } catch (error) {
+      console.error(
+        "Failed to disconnect order expiration worker Redis connection:",
+        error,
+      );
+    }
+  }
+};
 
 const getConnection = (): Redis => {
   if (!connection) {
@@ -58,85 +114,134 @@ export const expireOrderJobProcessor = async (
  * Starts the order-expiration Worker and waits until it is actually ready
  * to consume jobs (BullMQ `waitUntilReady()`). Successful construction is
  * NOT treated as successful startup: asynchronous connection errors reject
- * the returned promise. On readiness failure any partially initialized
- * Worker/connection is torn down before the error propagates, so a later
- * call starts cleanly instead of reusing broken state.
+ * the returned promise. On readiness failure the attempt tears down its
+ * own Worker/connection before the promise rejects, and the cached
+ * promise is cleared only after that teardown has fully settled — so a
+ * concurrent caller joins the failed attempt instead of racing its
+ * cleanup, and a later call retries from a clean state.
  *
  * Idempotent: concurrent or repeated calls share one startup attempt and
  * one Worker instance (listeners are attached exactly once, at
- * construction). Uses a dedicated ioredis connection — never the shared
+ * construction) — unless a shutdown is queued/running, in which case the
+ * cached promise is stale: the request queues a fresh attempt behind the
+ * teardown instead of returning a Worker that is about to close.
+ * Startup and shutdown are serialized through a single
+ * lifecycle chain, so teardown can never touch resources belonging to a
+ * newer Worker. Uses a dedicated ioredis connection — never the shared
  * node-redis singleton.
  */
 export const startOrderExpirationWorker =
   (): Promise<Worker<OrderExpirationJobData>> => {
     if (startPromise) {
-      return startPromise;
+      const cachedIsStale =
+        shutdownsPending > 0 &&
+        startPromiseSequence <= lastShutdownRequestSequence;
+      if (!cachedIsStale) {
+        return startPromise;
+      }
+      // A shutdown is queued/running that will tear down the cached
+      // attempt's Worker. Fall through: the fresh attempt below is
+      // enqueued behind that teardown and initializes a new Worker.
+      // (A second start during the same window returns this fresh
+      // attempt from the cache — its sequence is past the watermark.)
     }
 
-    startPromise = (async () => {
+    attemptSequence += 1;
+    startPromiseSequence = attemptSequence;
+
+    const attempt = enqueueLifecycle(async () => {
+      let attemptConnection: Redis | null = null;
+      let attemptWorker: Worker<OrderExpirationJobData> | null = null;
+
       try {
-        worker = new Worker<OrderExpirationJobData>(
+        attemptConnection = getConnection();
+        attemptWorker = new Worker<OrderExpirationJobData>(
           ORDER_EXPIRATION_QUEUE_NAME,
           expireOrderJobProcessor,
-          { connection: getConnection() },
+          { connection: attemptConnection },
         );
+        worker = attemptWorker;
 
         // Worker-level runtime/connection errors (distinct from per-job
         // "failed" events). Attached before readiness so synchronous and
         // asynchronous startup errors are handled, never unhandled.
-        worker.on("error", (err) => {
+        attemptWorker.on("error", (err) => {
           console.error("❌ Order expiration worker error:", err.message);
         });
 
-        worker.on("failed", (job, err) => {
+        attemptWorker.on("failed", (job, err) => {
           console.error(
             `Order expiration job failed for order ${job?.data?.orderId} (attempt ${job?.attemptsMade}):`,
             err.message,
           );
         });
 
-        await worker.waitUntilReady();
-        return worker;
+        await attemptWorker.waitUntilReady();
+        return attemptWorker;
       } catch (error) {
-        // Tear down partial state so no zombie Worker/connection remains,
+        // Tear down only this attempt's own instances (identity-safe:
+        // serialized lifecycle guarantees globals still refer to them),
         // then propagate the startup failure to the caller.
-        await closeOrderExpirationWorker();
-        startPromise = null;
+        if (worker === attemptWorker) {
+          worker = null;
+        }
+        if (connection === attemptConnection) {
+          connection = null;
+        }
+        await teardownWorker(attemptWorker, attemptConnection);
         throw error;
       }
-    })();
+    });
 
-    return startPromise;
+    startPromise = attempt;
+
+    // On success the resolved promise stays cached so repeat calls return
+    // the same Worker. On failure it is cleared only now — i.e. after the
+    // attempt's in-chain teardown above has completely finished — and
+    // only if no newer attempt has replaced it.
+    void attempt.then(
+      () => undefined,
+      () => {
+        if (startPromise === attempt) {
+          startPromise = null;
+        }
+      },
+    );
+
+    return attempt;
   };
 
 /**
  * Closes the Worker and disconnects its dedicated Redis connection.
- * Safe when never started and safe to call repeatedly. Does not touch the
- * queue or the shared node-redis singleton.
+ * Safe when never started and safe to call repeatedly. Serialized with
+ * startup through the lifecycle chain: waits for any in-flight attempt
+ * to settle, then tears down exactly the instances current at execution
+ * time. Does not touch the queue or the shared node-redis singleton.
  */
 export const closeOrderExpirationWorker = async (): Promise<void> => {
-  startPromise = null;
+  const sequenceAtRequest = attemptSequence;
+  // Recorded synchronously at call time (before any await) so a start
+  // requested while this shutdown is merely queued — not yet executing —
+  // can tell the cached startup promise is stale and queue behind us.
+  shutdownsPending += 1;
+  lastShutdownRequestSequence = sequenceAtRequest;
 
-  if (worker) {
-    const activeWorker = worker;
-    worker = null;
-    try {
-      await activeWorker.close();
-    } catch (error) {
-      console.error("Failed to close order expiration worker:", error);
-    }
-  }
+  try {
+    await enqueueLifecycle(async () => {
+      const workerToClose = worker;
+      worker = null;
+      const connectionToClose = connection;
+      connection = null;
 
-  if (connection) {
-    const activeConnection = connection;
-    connection = null;
-    try {
-      activeConnection.disconnect();
-    } catch (error) {
-      console.error(
-        "Failed to disconnect order expiration worker Redis connection:",
-        error,
-      );
-    }
+      // Clear the cached startup promise only if no newer attempt was
+      // requested after this shutdown: a queued newer attempt owns it.
+      if (attemptSequence === sequenceAtRequest) {
+        startPromise = null;
+      }
+
+      await teardownWorker(workerToClose, connectionToClose);
+    });
+  } finally {
+    shutdownsPending -= 1;
   }
 };
