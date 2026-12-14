@@ -1,5 +1,6 @@
 import { NextFunction, Request, Response } from "express";
 import multer, { FileFilterCallback, MulterError, StorageEngine } from "multer";
+import { createHash } from "node:crypto";
 import fs from "fs/promises";
 import path from "path";
 import { errorCode } from "../config/error-code";
@@ -74,6 +75,8 @@ const uploadThroughStorageProvider = async (
     throw new Error("Uploaded file data is unavailable.");
   }
 
+  const contentHash = createHash("sha256").update(buffer).digest("hex");
+
   const result = await storageService.uploadFile(
     {
       buffer,
@@ -108,6 +111,7 @@ const uploadThroughStorageProvider = async (
     identifier,
     category,
     provider: env.storageProvider,
+    contentHash,
   };
 };
 

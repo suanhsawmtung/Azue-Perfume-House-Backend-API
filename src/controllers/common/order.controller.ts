@@ -69,6 +69,7 @@ export const submitPayment = async (
       userId,
       image: storageFile?.value || null,
       imagePublicId: storageFile?.publicId || null,
+      imageContentHash: storageFile?.contentHash || null,
       note: (req.body as any)?.note ?? null,
       idempotencyKey: req.get("Idempotency-Key") || "",
     });

@@ -18,6 +18,7 @@ export type SubmitCustomerPaymentParams = {
   userId: number;
   image: string | null;
   imagePublicId: string | null;
+  imageContentHash: string | null;
   note?: string | null;
   idempotencyKey: string;
 };
@@ -35,9 +36,43 @@ export type DeleteCustomerPaymentParams = {
   userId: number;
 };
 
+export const normalizeCustomerPaymentNote = (note?: string | null): string | null => {
+  if (note == null) return null;
+  const trimmed = note.trim();
+  return trimmed ? trimmed : null;
+};
+
+export const buildCustomerPaymentFingerprint = (params: {
+  orderCode: string;
+  imageContentHash: string | null;
+  note?: string | null;
+}) => ({
+  orderCode: params.orderCode,
+  imageContentHash: params.imageContentHash?.toLowerCase() ?? null,
+  note: normalizeCustomerPaymentNote(params.note),
+});
+
+const deleteDuplicateUpload = async (
+  retryIdentifier: string | null,
+  originalPayment: Pick<Payment, "image" | "imagePublicId"> | null,
+) => {
+  if (!retryIdentifier) return;
+  if (
+    retryIdentifier === originalPayment?.imagePublicId ||
+    retryIdentifier === originalPayment?.image
+  ) {
+    return;
+  }
+  try {
+    await new StorageService().deleteFile(retryIdentifier, "order");
+  } catch (error) {
+    console.warn("R2 upload cleanup failed:", error);
+  }
+};
+
 export class CustomerPaymentService {
   async submitPayment(params: SubmitCustomerPaymentParams): Promise<ServiceResponseT<Payment>> {
-    const { orderCode, userId, image, imagePublicId, note, idempotencyKey } = params;
+    const { orderCode, userId, image, imagePublicId, imageContentHash, note, idempotencyKey } = params;
 
     if (!idempotencyKey || !idempotencyKey.trim()) {
       throw createError({ message: "Idempotency-Key header is required.", status: 400, code: errorCode.invalid });
@@ -51,12 +86,17 @@ export class CustomerPaymentService {
       throw createError({ message: "Order not found.", status: 404, code: errorCode.notFound });
     }
 
-    const payloadFingerprint = {
+    if (!imageContentHash || !/^[0-9a-f]{64}$/i.test(imageContentHash)) {
+      throw createError({ message: "Payment screenshot content hash is required.", status: 400, code: errorCode.invalid });
+    }
+
+    const normalizedNote = normalizeCustomerPaymentNote(note);
+
+    const payloadFingerprint = buildCustomerPaymentFingerprint({
       orderCode,
-      image,
-      imagePublicId: imagePublicId ?? null,
-      note: note ?? null,
-    };
+      imageContentHash,
+      note: normalizedNote,
+    });
 
     const result = await prisma.$transaction(async (tx) => {
       const lockedOrder = await lockOrderForUpdate(tx, order.id);
@@ -68,23 +108,19 @@ export class CustomerPaymentService {
       // successful prior submission can be returned even after the deadline.
       const idempotencyRecord = await findIdempotencyRecord(tx, idempotencyKey, IdempotencyScope.PAYMENT_SUBMISSION);
       if (idempotencyRecord) {
+        const existingPayment = idempotencyRecord.resourceId
+          ? await tx.payment.findUnique({ where: { id: idempotencyRecord.resourceId } })
+          : null;
+
         if (idempotencyRecord.requestHash !== hashIdempotencyPayload(payloadFingerprint)) {
+          await deleteDuplicateUpload(imagePublicId || image, existingPayment);
           throw createError({ message: "Idempotency key reused with different payload.", status: 409, code: errorCode.invalid });
         }
-        if (idempotencyRecord.resourceId) {
-          const existingPayment = await tx.payment.findUnique({ where: { id: idempotencyRecord.resourceId } });
-          if (existingPayment) {
-            // Remove the newly uploaded duplicate object created by this retry.
-            const identifier = imagePublicId || image;
-            if (identifier) {
-              try {
-                await new StorageService().deleteFile(identifier, "order");
-              } catch (error) {
-                console.warn("R2 upload cleanup failed:", error);
-              }
-            }
-            return existingPayment;
-          }
+        if (existingPayment) {
+          // Remove the newly uploaded duplicate object created by this retry;
+          // the original payment's image is never the delete target.
+          await deleteDuplicateUpload(imagePublicId || image, existingPayment);
+          return existingPayment;
         }
       }
 
@@ -122,7 +158,7 @@ export class CustomerPaymentService {
           method: PaymentMethod.BANK_TRANSFER,
           amount: null,
           status: PaymentStatus.PENDING,
-          note: note ?? null,
+          note: normalizedNote,
           image: image,
           imagePublicId: imagePublicId ?? null,
         },
