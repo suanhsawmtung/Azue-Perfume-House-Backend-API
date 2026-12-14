@@ -68,6 +68,7 @@ export class OrderService implements IOrderService {
           image: true,
           status: true,
           paymentStatus: true,
+          paymentSubmissionDeadline: true,
           createdAt: true,
           totalPrice: true,
           customerAddress: true,

@@ -18,6 +18,7 @@ export class OrderDto {
       image: order.image,
       status: order.status,
       paymentStatus: order.paymentStatus,
+      paymentSubmissionDeadline: order.paymentSubmissionDeadline,
       createdAt: order.createdAt,
       totalPrice: order.totalPrice,
       customerAddress: order.customerAddress,

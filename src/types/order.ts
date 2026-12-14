@@ -105,6 +105,7 @@ export type OrderCardQueryDataT = Pick<
   | "image"
   | "status"
   | "paymentStatus"
+  | "paymentSubmissionDeadline"
   | "createdAt"
   | "totalPrice"
   | "customerAddress"
