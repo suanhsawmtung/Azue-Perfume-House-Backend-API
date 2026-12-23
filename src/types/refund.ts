@@ -1,4 +1,7 @@
-import { Refund, RefundStatus } from "@prisma/client";
+import { Prisma,
+  Refund,
+  RefundStatus,
+} from "@prisma/client";
 
 export interface ListRefundsParams {
   limit?: number;
@@ -18,10 +21,15 @@ export interface CreateRefundParams {
   orderCode: string;
   amount: number;
   reason?: string;
+  image?: string | null;
+  imagePublicId?: string | null;
 }
 
 export interface UpdateRefundParams {
   reason?: string;
+  image?: string | null;
+  imagePublicId?: string | null;
+  voidReason?: string | null;
 }
 
 export interface VoidRefundParams {
@@ -29,12 +37,36 @@ export interface VoidRefundParams {
   voidById: number;
 }
 
-export type ListRefundT = Refund & {
-  order: {
+export type RefundOrderT = {
+  id: number;
+  code: string;
+  status: string;
+  paymentStatus: string;
+  totalPrice: Prisma.Decimal;
+  userId: number;
+  user: {
     id: number;
-    code: string;
+    firstName: string | null;
+    lastName: string | null;
+    username: string;
+    email: string;
   };
 };
+
+export type RefundVoidedByT = {
+  id: number;
+  firstName: string | null;
+  lastName: string | null;
+  username: string;
+  email: string;
+};
+
+export type RefundT = Refund & {
+  order: RefundOrderT;
+  voidedBy: RefundVoidedByT | null;
+};
+
+export type ListRefundT = RefundT;
 
 export type ListRefundResultT = {
   items: ListRefundT[];

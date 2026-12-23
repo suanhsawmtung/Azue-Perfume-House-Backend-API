@@ -247,6 +247,18 @@ export const uploadOrderImage = createMulterMiddleware(
   "order",
 );
 
+export const uploadPaymentImage = createMulterMiddleware(
+  createUpload("payment"),
+  "image",
+  "payment",
+);
+
+export const uploadRefundImage = createMulterMiddleware(
+  createUpload("refund"),
+  "image",
+  "refund",
+);
+
 // Default export for backward compatibility (profile images)
 const upload = createMulterMiddleware(createUpload(""), "avatar", "");
 

@@ -3,6 +3,7 @@ import { errorCode } from "../../config/error-code";
 import { AdminPaymentService } from "../../services/payment/admin.service";
 import { CustomRequest } from "../../types/common";
 import { createError } from "../../utils/common";
+import { cleanupUploadedFiles } from "../../utils/file-cleanup";
 
 const adminPaymentService = new AdminPaymentService();
 
@@ -57,12 +58,21 @@ export const createPayment = async (
       });
     }
 
+    const file = (req as any).file as Express.Multer.File | undefined;
+    const storageFile = (req as any).storageFile;
+
     const result = await adminPaymentService.createPayment({
       ...req.body,
+      image: storageFile?.value || file?.filename || null,
+      imagePublicId: storageFile?.publicId || null,
       createdById: userId,
     });
+
+    (req as any).uploadedFiles = [];
+
     return res.status(201).json(result);
   } catch (error: any) {
+    await cleanupUploadedFiles(req);
     next(error);
   }
 };
@@ -83,9 +93,21 @@ export const updatePayment = async (
       });
     }
 
-    const result = await adminPaymentService.updatePayment(id, req.body);
+    if ((req as any).file || (req as any).storageFile) {
+      throw createError({
+        message:
+          "Payment image cannot be updated. Void this payment and create a new one if the screenshot or amount needs correction.",
+        status: 400,
+        code: errorCode.invalid,
+      });
+    }
+
+    const result = await adminPaymentService.updatePayment(id, {
+      ...req.body,
+    });
     return res.status(200).json(result);
   } catch (error: any) {
+    await cleanupUploadedFiles(req);
     next(error);
   }
 };

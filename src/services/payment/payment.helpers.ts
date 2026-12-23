@@ -4,6 +4,7 @@ import {
   ListPaymentsParams,
   ParsePaymentQueryParamsResult,
 } from "../../types/payment";
+import { safeUserWithIdSelect } from "../../types/safe-user";
 
 export const parsePaymentQueryParams = (
   query: ListPaymentsParams,
@@ -93,36 +94,55 @@ export const buildPaymentWhereClause = (params: {
   return where;
 };
 
+export const paymentListSelect = {
+  id: true,
+  orderId: true,
+  method: true,
+  amount: true,
+  status: true,
+  reference: true,
+  note: true,
+  image: true,
+  imagePublicId: true,
+  paidAt: true,
+  voidedAt: true,
+  voidedById: true,
+  voidReason: true,
+  createdAt: true,
+  updatedAt: true,
+  deletedAt: true,
+  order: {
+    select: {
+      id: true,
+      code: true,
+      status: true,
+      paymentStatus: true,
+      totalPrice: true,
+      userId: true,
+      user: {
+        select: safeUserWithIdSelect,
+      },
+    },
+  },
+  voidedBy: {
+    select: safeUserWithIdSelect,
+  },
+} satisfies Prisma.PaymentSelect;
+
 export const findPaymentById = async (id: number) => {
   return await prisma.payment.findFirst({
     where: {
       id,
       deletedAt: null,
     },
-    include: {
-      order: {
-        select: {
-          id: true,
-          code: true,
-          totalPrice: true,
-          source: true,
-        },
-      },
-    },
+    select: paymentListSelect,
   });
 };
 
 export const createPaymentRecord = async (data: Prisma.PaymentCreateInput) => {
   return await prisma.payment.create({
     data,
-    include: {
-      order: {
-        select: {
-          id: true,
-          code: true,
-        },
-      },
-    },
+    select: paymentListSelect,
   });
 };
 
@@ -133,14 +153,7 @@ export const updatePaymentRecord = async (
   return await prisma.payment.update({
     where: { id },
     data,
-    include: {
-      order: {
-        select: {
-          id: true,
-          code: true,
-        },
-      },
-    },
+    select: paymentListSelect,
   });
 };
 
@@ -152,3 +165,17 @@ export const deletePaymentRecord = async (id: number) => {
     },
   });
 };
+
+export const paymentOrderSelect = {
+  id: true,
+  code: true,
+  status: true,
+  paymentStatus: true,
+  totalPrice: true,
+  userId: true,
+  user: {
+    select: safeUserWithIdSelect,
+  },
+} satisfies Prisma.OrderSelect;
+
+export const paymentListOrderBy = { createdAt: "desc" } as const;

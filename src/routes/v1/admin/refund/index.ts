@@ -10,6 +10,7 @@ import {
 import { permit } from "../../../../middlewares/check-permissions";
 import { isAuthenticated } from "../../../../middlewares/ensure-authenticated";
 import { handleValidationError } from "../../../../middlewares/error-handler";
+import { handleMulterError, uploadRefundImage } from "../../../../middlewares/file-upload";
 import {
   createRefundValidation,
   updateRefundValidation,
@@ -36,6 +37,8 @@ router.post(
   "/",
   isAuthenticated,
   permit(true, Role.ADMIN),
+  uploadRefundImage,
+  handleMulterError,
   createRefundValidation,
   handleValidationError,
   createRefund
@@ -45,6 +48,8 @@ router.patch(
   "/:id",
   isAuthenticated,
   permit(true, Role.ADMIN),
+  uploadRefundImage,
+  handleMulterError,
   updateRefundValidation,
   handleValidationError,
   updateRefund

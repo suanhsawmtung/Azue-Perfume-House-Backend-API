@@ -164,6 +164,8 @@ describe("admin manual payment creation", () => {
         reference: "ref-1",
         note: "Manual cash payment",
         paidAt: null,
+        image: null,
+        imagePublicId: null,
       },
     });
     expect(tx.transaction.create).toHaveBeenCalledWith({
@@ -178,6 +180,39 @@ describe("admin manual payment creation", () => {
       },
     });
     expect(recalculateOrderPaymentStatus).toHaveBeenCalledWith(tx, orderId, 100.0);
+  });
+
+  it("persists image and imagePublicId when provided on create", async () => {
+    (findOrderRecordByCode as jest.Mock).mockResolvedValue(existingOrder);
+    const tx = buildCreateTx();
+    (lockOrderForUpdate as jest.Mock).mockResolvedValue(lockedOrder);
+    (getOrderFinancialTotals as jest.Mock).mockResolvedValue({
+      approvedPaymentsTotal: 0,
+      successfulRefundsTotal: 0,
+    });
+    (recalculateOrderPaymentStatus as jest.Mock).mockResolvedValue({
+      paymentStatus: "PARTIALLY_PAID",
+      approvedPaymentsTotal: 50,
+      successfulRefundsTotal: 0,
+    });
+    (prisma.$transaction as jest.Mock).mockImplementation((cb: any) => cb(tx));
+
+    const svc = new AdminPaymentService();
+    await svc.createPayment({
+      orderCode,
+      method: PaymentMethod.CARD,
+      amount: 50,
+      image: "payment-proof.jpg",
+      imagePublicId: "payment-pid",
+      createdById: adminUserId,
+    });
+
+    expect(tx.payment.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        image: "payment-proof.jpg",
+        imagePublicId: "payment-pid",
+      }),
+    });
   });
 
   it("rejects amount greater than remaining balance", async () => {

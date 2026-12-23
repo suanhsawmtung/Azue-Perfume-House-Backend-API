@@ -1,7 +1,11 @@
+import { createHash } from "crypto";
 import { faker } from "@faker-js/faker";
 import {
+  IdempotencyScope,
+  IdempotencyStatus,
   InventoryType,
   OrderPaymentStatus,
+  OrderSource,
   OrderStatus,
   PaymentMethod,
   PaymentStatus,
@@ -19,6 +23,40 @@ import { createSlug, ensureUniqueSlug } from "../src/utils/common";
 
 import redisClient, { connectRedis } from "../src/config/redis";
 import { brands, categories, posts, products } from "./data";
+
+const seedPaymentSubmissionDeadline = (
+  orderDate: Date,
+  status: OrderStatus,
+): Date => {
+  const orderTime = moment(orderDate);
+  if (status === OrderStatus.CANCELLED || status === OrderStatus.REJECTED) {
+    return orderTime.clone().subtract(1, "hour").toDate();
+  }
+  return orderTime.clone().add(72, "hours").toDate();
+};
+
+const seedTransaction = async (data: {
+  type: TransactionType;
+  direction: TransactionDirection;
+  amount: number;
+  source: string;
+  reference?: string | null;
+  note?: string | null;
+  createdAt?: Date;
+}) => {
+  return await prisma.transaction.create({
+    data: {
+      type: data.type,
+      direction: data.direction,
+      amount: data.amount,
+      source: data.source,
+      reference: data.reference ?? null,
+      note: data.note ?? null,
+      createdAt: data.createdAt ?? new Date(),
+      updatedAt: data.createdAt ?? new Date(),
+    },
+  });
+};
 
 export function createRandomUser() {
   return {
@@ -45,6 +83,7 @@ export async function main() {
   await redisClient.flushDb();
 
   console.log("Cleaning up database...");
+  await prisma.idempotencyKey.deleteMany({});
   await prisma.review.deleteMany({});
   await prisma.orderItem.deleteMany({});
   await prisma.refund.deleteMany({});
@@ -394,15 +433,16 @@ export async function main() {
           .date(faker.number.int({ min: 1, max: maxDay }))
           .toDate();
 
-        // Create an order
-        const createdOrder = await prisma.order.create({
+        const order = await prisma.order.create({
           data: {
             userId: randomUser.id,
             code: faker.string.alphanumeric({ length: 15, casing: "upper" }),
             totalPrice: 0, // Will update later
             status: status,
+            source: OrderSource.CUSTOMER,
             image:
               "https://scontent.fkul8-2.fna.fbcdn.net/v/t39.30808-6/605866286_869566848795608_7694348803099753370_n.jpg?_nc_cat=106&ccb=1-7&_nc_sid=833d8c&_nc_ohc=v5Hoh8FZGDUQ7kNvwFx_lIW&_nc_oc=AdpsJUoFPLdLy3j1O9R1SPrZvH7RJ5OvA-EDcRYgZWK2jQfGPErURd03s4Fm3_lAL_WtaS6Q_fmS1Lj0GArowOGt&_nc_zt=23&_nc_ht=scontent.fkul8-2.fna&_nc_gid=Jees17g3HiQO91bikO5VdA&_nc_ss=7b2a8&oh=00_Af9qz1QNHko7N2_Jv7AlxM61XZna5f0-8hKiOyLD0zZkGw&oe=6A220D53",
+            imagePublicId: null,
             paymentStatus: paymentStatus,
             customerName:
               `${randomUser.firstName ?? ""} ${randomUser.lastName ?? ""}`
@@ -414,6 +454,7 @@ export async function main() {
             ),
             customerAddress: faker.location.streetAddress().slice(0, 255),
             customerNotes: faker.lorem.sentence().slice(0, 500),
+            paymentSubmissionDeadline: seedPaymentSubmissionDeadline(orderDate, status),
             createdAt: orderDate,
             updatedAt: orderDate,
             ...(status === "REJECTED"
@@ -439,7 +480,7 @@ export async function main() {
 
           await prisma.orderItem.create({
             data: {
-              orderId: createdOrder.id,
+              orderId: order.id,
               productVariantId: randomVariant.id,
               quantity: quantity,
               price: price,
@@ -466,7 +507,7 @@ export async function main() {
 
         // Update order total price
         await prisma.order.update({
-          where: { id: createdOrder.id },
+          where: { id: order.id },
           data: { totalPrice: orderTotal },
         });
 
@@ -475,30 +516,31 @@ export async function main() {
           monthlyRevenue += orderTotal;
           await prisma.payment.create({
             data: {
-              orderId: createdOrder.id,
+              orderId: order.id,
               method: PaymentMethod.BANK_TRANSFER,
               amount: orderTotal,
               status: PaymentStatus.SUCCESS,
+              reference: `PAY-${order.code}`,
+              note: `Payment for order ${order.code}`,
               paidAt: orderDate,
               createdAt: orderDate,
+              updatedAt: orderDate,
             },
           });
 
-          await prisma.transaction.create({
-            data: {
-              type: TransactionType.PAYMENT,
-              direction: TransactionDirection.IN,
-              amount: orderTotal,
-              source: "Order Payment",
-              reference: `PAY-${createdOrder.code}`,
-              note: `Payment for order ${createdOrder.code}`,
-              createdAt: orderDate,
-            },
+          await seedTransaction({
+            type: TransactionType.PAYMENT,
+            direction: TransactionDirection.IN,
+            amount: orderTotal,
+            source: "Order Payment",
+            reference: `PAY-${order.code}`,
+            note: `Payment for order ${order.code}`,
+            createdAt: orderDate,
           });
         }
 
         console.log(
-          `Created ${status} order: ${createdOrder.code} for ${targetMonth.format("MMM YYYY")}`,
+          `Created ${status} order: ${order.code} for ${targetMonth.format("MMM YYYY")}`,
         );
       }
 
@@ -519,16 +561,13 @@ export async function main() {
             .date(faker.number.int({ min: 1, max: maxDay }))
             .toDate();
 
-          await prisma.transaction.create({
-            data: {
-              type: TransactionType.EXPENSE,
-              direction: TransactionDirection.OUT,
-              amount: amount,
-              source: "Operating Expense",
-              note: expense.name,
-              createdAt: expenseDate,
-              updatedAt: expenseDate,
-            },
+          await seedTransaction({
+            type: TransactionType.EXPENSE,
+            direction: TransactionDirection.OUT,
+            amount: amount,
+            source: "Operating Expense",
+            note: expense.name,
+            createdAt: expenseDate,
           });
         }
         console.log(
@@ -582,8 +621,10 @@ export async function main() {
           code,
           totalPrice: 0,
           status: OrderStatus.CANCELLED,
+          source: OrderSource.CUSTOMER,
           image:
             "https://scontent.fkul8-2.fna.fbcdn.net/v/t39.30808-6/605866286_869566848795608_7694348803099753370_n.jpg?_nc_cat=106&ccb=1-7&_nc_sid=833d8c&_nc_ohc=v5Hoh8FZGDUQ7kNvwFx_lIW&_nc_oc=AdpsJUoFPLdLy3j1O9R1SPrZvH7RJ5OvA-EDcRYgZWK2jQfGPErURd03s4Fm3_lAL_WtaS6Q_fmS1Lj0GArowOGt&_nc_zt=23&_nc_ht=scontent.fkul8-2.fna&_nc_gid=Jees17g3HiQO91bikO5VdA&_nc_ss=7b2a8&oh=00_Af9qz1QNHko7N2_Jv7AlxM61XZna5f0-8hKiOyLD0zZkGw&oe=6A220D53",
+          imagePublicId: null,
           paymentStatus: scenario.paymentStatus,
           customerName:
             `${randomUser.firstName ?? ""} ${randomUser.lastName ?? ""}`.trim() ||
@@ -593,9 +634,14 @@ export async function main() {
             15,
           ),
           customerAddress: faker.location.streetAddress().slice(0, 255),
+          customerNotes: "Seeded for refund testing.",
+          paymentSubmissionDeadline: seedPaymentSubmissionDeadline(
+            orderDate,
+            OrderStatus.CANCELLED,
+          ),
+          cancelledReason: "Seeded for refund testing.",
           createdAt: orderDate,
           updatedAt: orderDate,
-          cancelledReason: "Seeded for refund testing.",
         },
       });
 
@@ -621,27 +667,29 @@ export async function main() {
       });
 
       // Payment (Paid)
-      await prisma.payment.create({
+      const payment = await prisma.payment.create({
         data: {
           orderId: order.id,
           method: PaymentMethod.BANK_TRANSFER,
           amount: price,
           status: PaymentStatus.SUCCESS,
+          reference: `PAY-${code}`,
+          note: "Seeded payment",
           paidAt: orderDate,
           createdAt: orderDate,
+          updatedAt: orderDate,
         },
       });
 
       // Transaction IN
-      await prisma.transaction.create({
-        data: {
-          type: TransactionType.PAYMENT,
-          direction: TransactionDirection.IN,
-          amount: price,
-          source: "Order Payment",
-          reference: `PAY-${code}`,
-          createdAt: orderDate,
-        },
+      await seedTransaction({
+        type: TransactionType.PAYMENT,
+        direction: TransactionDirection.IN,
+        amount: price,
+        source: "Order Payment",
+        reference: `PAY-${code}`,
+        note: `Payment for order ${code}`,
+        createdAt: orderDate,
       });
 
       // Refund if applicable
@@ -654,22 +702,142 @@ export async function main() {
             reason: "Seeded refund",
             status: RefundStatus.SUCCESS,
             createdAt: orderDate,
+            updatedAt: orderDate,
           },
         });
 
-        await prisma.transaction.create({
+        await seedTransaction({
+          type: TransactionType.REFUND,
+          direction: TransactionDirection.OUT,
+          amount: refundAmount,
+          source: "Order Refund",
+          reference: `REF-${code}`,
+          note: `Refund for order ${code}`,
+          createdAt: orderDate,
+        });
+      }
+
+      // A fully refunded order also gets a voided payment and voided refund to exercise the void columns
+      if (scenario.refundAmountRatio === 1) {
+        const voidedPayment = await prisma.payment.create({
           data: {
-            type: TransactionType.REFUND,
-            direction: TransactionDirection.OUT,
-            amount: refundAmount,
-            source: "Order Refund",
-            reference: `REF-${code}`,
+            orderId: order.id,
+            method: PaymentMethod.CARD,
+            amount: price,
+            status: PaymentStatus.VOIDED,
+            reference: `PAY-VOID-${code}`,
+            note: "Seeded voided payment",
+            paidAt: orderDate,
+            voidedAt: orderDate,
+            voidedById: adminUser.id,
+            voidReason: "Seeded void scenario.",
             createdAt: orderDate,
+            updatedAt: orderDate,
           },
         });
+        console.log(`Created voided payment ${voidedPayment.id} for ${scenario.desc}`);
+
+        const voidedRefund = await prisma.refund.create({
+          data: {
+            orderId: order.id,
+            amount: price,
+            reason: "Seeded voided refund",
+            status: RefundStatus.VOIDED,
+            voidedAt: orderDate,
+            voidedById: adminUser.id,
+            voidReason: "Seeded void scenario.",
+            createdAt: orderDate,
+            updatedAt: orderDate,
+          },
+        });
+        console.log(`Created voided refund ${voidedRefund.id} for ${scenario.desc}`);
       }
       console.log(`Created ${scenario.desc}`);
     }
+  }
+
+  // Seed idempotency keys exercising the order/payment scopes and void metadata
+  if (allClients.length > 0) {
+    console.log("Seeding idempotency keys...");
+    const customerOrder = await prisma.order.findFirst({
+      where: { status: OrderStatus.PENDING, source: OrderSource.CUSTOMER, deletedAt: null },
+      orderBy: { createdAt: "desc" },
+      include: { orderItems: true },
+    });
+
+    if (customerOrder) {
+      const pendingPayment = await prisma.payment.create({
+        data: {
+          orderId: customerOrder.id,
+          method: PaymentMethod.BANK_TRANSFER,
+          amount: null,
+          status: PaymentStatus.PENDING,
+          reference: `PEND-${customerOrder.code}`,
+          note: "Seeded pending payment submission",
+          image: `${customerOrder.code}-slip.jpg`,
+          imagePublicId: `${customerOrder.code}-slip`,
+          createdAt: customerOrder.createdAt,
+          updatedAt: customerOrder.createdAt,
+        },
+      });
+
+      await prisma.idempotencyKey.create({
+        data: {
+          key: `seed-payment-submit-${customerOrder.id}`,
+          scope: IdempotencyScope.PAYMENT_SUBMISSION,
+          userId: customerOrder.userId,
+          requestHash: createHash("sha256").update(`seed-payment-submit-${customerOrder.id}`).digest("hex"),
+          status: IdempotencyStatus.COMPLETED,
+          resourceType: "Payment",
+          resourceId: pendingPayment.id,
+          resourceCode: pendingPayment.reference,
+          responseJson: { id: pendingPayment.id, status: pendingPayment.status },
+          createdAt: customerOrder.createdAt,
+          updatedAt: customerOrder.createdAt,
+        },
+      });
+    }
+
+    const doneOrder = await prisma.order.findFirst({
+      where: { status: OrderStatus.DONE, source: OrderSource.CUSTOMER, deletedAt: null },
+      orderBy: { createdAt: "desc" },
+    });
+
+    if (doneOrder) {
+      await prisma.idempotencyKey.create({
+        data: {
+          key: `seed-order-create-${doneOrder.id}`,
+          scope: IdempotencyScope.ORDER_CREATE,
+          userId: doneOrder.userId,
+          requestHash: createHash("sha256").update(`seed-order-create-${doneOrder.id}`).digest("hex"),
+          status: IdempotencyStatus.COMPLETED,
+          resourceType: "Order",
+          resourceId: doneOrder.id,
+          resourceCode: doneOrder.code,
+          responseJson: { id: doneOrder.id, code: doneOrder.code },
+          createdAt: doneOrder.createdAt,
+          updatedAt: doneOrder.createdAt,
+        },
+      });
+    }
+
+    for (const user of allClients.slice(0, 2)) {
+      await prisma.idempotencyKey.create({
+        data: {
+          key: `seed-order-create-${user.id}-stale`,
+          scope: IdempotencyScope.ORDER_CREATE,
+          userId: user.id,
+          requestHash: createHash("sha256").update(`stale-${user.id}`).digest("hex"),
+          status: IdempotencyStatus.IN_PROGRESS,
+          resourceType: null,
+          resourceId: null,
+          resourceCode: null,
+          createdAt: moment().subtract(3, "days").toDate(),
+          updatedAt: moment().subtract(3, "days").toDate(),
+        },
+      });
+    }
+    console.log("Seeded idempotency keys.");
   }
 
   // Seed Reviews

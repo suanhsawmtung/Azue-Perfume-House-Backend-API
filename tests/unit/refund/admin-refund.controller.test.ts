@@ -93,10 +93,13 @@ describe("admin refund controller", () => {
 
       await createRefund(req, res, next);
 
-      // Body is passed through unchanged (numeric-string normalization is the
-      // service's job); authenticated ID is injected separately.
+      // Body is passed through with uploaded image fields attached; numeric-string
+      // normalization is the service's job; authenticated ID is injected separately.
       expect(mockCreateRefund).toHaveBeenCalledTimes(1);
-      expect(mockCreateRefund).toHaveBeenCalledWith(body, adminId);
+      expect(mockCreateRefund).toHaveBeenCalledWith(
+        { ...body, image: null, imagePublicId: null },
+        adminId,
+      );
       expect(res.status).toHaveBeenCalledWith(201);
       expect(res.json).toHaveBeenCalledTimes(1);
       expect(next).not.toHaveBeenCalled();

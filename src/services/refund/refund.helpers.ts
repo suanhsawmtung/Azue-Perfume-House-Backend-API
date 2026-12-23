@@ -1,5 +1,6 @@
 import { Prisma, RefundStatus } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
+import { safeUserWithIdSelect } from "../../types/safe-user";
 import type {
   ListRefundsParams,
   ParseRefundQueryParamsResult,
@@ -72,12 +73,45 @@ export const buildRefundWhereClause = ({
   return where;
 };
 
+export const refundListSelect = {
+  id: true,
+  orderId: true,
+  amount: true,
+  reason: true,
+  image: true,
+  imagePublicId: true,
+  voidedAt: true,
+  voidedById: true,
+  voidReason: true,
+  createdAt: true,
+  updatedAt: true,
+  deletedAt: true,
+  status: true,
+  order: {
+    select: {
+      id: true,
+      code: true,
+      status: true,
+      paymentStatus: true,
+      totalPrice: true,
+      userId: true,
+      user: {
+        select: safeUserWithIdSelect,
+      },
+    },
+  },
+  voidedBy: {
+    select: safeUserWithIdSelect,
+  },
+} satisfies Prisma.RefundSelect;
+
 export const findRefundById = async (id: number) => {
   return await prisma.refund.findFirst({
     where: {
       id,
       deletedAt: null,
     },
+    select: refundListSelect,
   });
 };
 
@@ -87,16 +121,7 @@ export const findRefundByIdWithOrder = async (id: number) => {
       id,
       deletedAt: null,
     },
-    include: {
-      order: {
-        select: {
-          id: true,
-          code: true,
-          totalPrice: true,
-          status: true,
-        },
-      },
-    },
+    select: refundListSelect,
   });
 };
 
@@ -105,14 +130,7 @@ export const createRefundRecord = async (
 ) => {
   return await prisma.refund.create({
     data: createRefundData,
-    include: {
-      order: {
-        select: {
-          id: true,
-          code: true,
-        },
-      },
-    },
+    select: refundListSelect,
   });
 };
 
@@ -123,14 +141,7 @@ export const updateRefundRecord = async (
   return await prisma.refund.update({
     where: { id },
     data: updateRefundData,
-    include: {
-      order: {
-        select: {
-          id: true,
-          code: true,
-        },
-      },
-    },
+    select: refundListSelect,
   });
 };
 

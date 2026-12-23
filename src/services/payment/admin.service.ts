@@ -2,7 +2,6 @@ import {
   Payment,
   PaymentStatus,
   Prisma,
-  RefundStatus,
   TransactionDirection,
   TransactionType,
 } from "@prisma/client";
@@ -18,21 +17,19 @@ import {
   VoidPaymentParams,
 } from "../../types/payment";
 import { createError } from "../../utils/common";
-import {
-  calculateOrderPaymentStatus,
-  findOrderRecordByCode,
-} from "../order/order.helpers";
 import { lockOrderForUpdate } from "../order/order-locking";
-import {
-  buildPaymentWhereClause,
-  findPaymentById,
-  parsePaymentQueryParams,
-  updatePaymentRecord,
-} from "./payment.helpers";
+import { findOrderRecordByCode } from "../order/order.helpers";
 import {
   getOrderFinancialTotals,
   recalculateOrderPaymentStatus,
 } from "./financial.helpers";
+import {
+  buildPaymentWhereClause,
+  findPaymentById,
+  parsePaymentQueryParams,
+  paymentListSelect,
+  updatePaymentRecord,
+} from "./payment.helpers";
 import { IAdminPaymentService } from "./payment.interface";
 
 export class AdminPaymentService implements IAdminPaymentService {
@@ -51,14 +48,7 @@ export class AdminPaymentService implements IAdminPaymentService {
     const [items, total] = await Promise.all([
       prisma.payment.findMany({
         where,
-        include: {
-          order: {
-            select: {
-              id: true,
-              code: true,
-            },
-          },
-        },
+        select: paymentListSelect,
         orderBy: {
           createdAt: "desc",
         },
@@ -104,7 +94,8 @@ export class AdminPaymentService implements IAdminPaymentService {
   async createPayment(
     params: CreatePaymentParams,
   ): Promise<ServiceResponseT<Payment>> {
-    const { orderCode, method, amount, reference, note, paidAt, createdById } = params;
+    const { orderCode, method, amount, reference, note, paidAt, image, imagePublicId, createdById } =
+      params;
 
     const order = await findOrderRecordByCode(orderCode);
 
@@ -191,6 +182,8 @@ export class AdminPaymentService implements IAdminPaymentService {
           reference: reference ?? null,
           note: note ?? null,
           paidAt: paidAt ? new Date(paidAt) : null,
+          image: image ?? null,
+          imagePublicId: imagePublicId ?? null,
         },
       });
 
@@ -222,7 +215,8 @@ export class AdminPaymentService implements IAdminPaymentService {
     id: number,
     params: UpdatePaymentParams,
   ): Promise<ServiceResponseT<Payment>> {
-    const { reference, note, paidAt, method } = params;
+    const { reference, note, paidAt, method, image, imagePublicId, voidReason } =
+      params;
 
     const existing = await findPaymentById(id);
     if (!existing) {
@@ -251,6 +245,13 @@ export class AdminPaymentService implements IAdminPaymentService {
       data.method = method;
     }
 
+    // Payment proof image is immutable after creation. To correct image/amount, void and recreate.
+
+    // Void reason can only be updated while the payment is VOIDED; ignore it otherwise.
+    if (voidReason !== undefined && existing.status === PaymentStatus.VOIDED) {
+      data.voidReason = voidReason ?? null;
+    }
+
     const payment = await updatePaymentRecord(id, data);
 
     return {
@@ -260,7 +261,10 @@ export class AdminPaymentService implements IAdminPaymentService {
     };
   }
 
-  async approvePayment(id: number, amount?: number): Promise<ServiceResponseT<Payment>> {
+  async approvePayment(
+    id: number,
+    amount?: number,
+  ): Promise<ServiceResponseT<Payment>> {
     return this.verifyPaymentInternal(id, PaymentStatus.SUCCESS, amount);
   }
 
@@ -407,7 +411,11 @@ export class AdminPaymentService implements IAdminPaymentService {
 
     // Validate amount before the transaction for approval (input validation, no DB dependency).
     if (status === PaymentStatus.SUCCESS) {
-      if (!verifiedAmount || !Number.isFinite(verifiedAmount) || verifiedAmount <= 0) {
+      if (
+        !verifiedAmount ||
+        !Number.isFinite(verifiedAmount) ||
+        verifiedAmount <= 0
+      ) {
         throw createError({
           message: "A verified amount is required before approving a payment.",
           status: 400,
@@ -469,7 +477,11 @@ export class AdminPaymentService implements IAdminPaymentService {
 
         // Conditional transition: only PENDING -> SUCCESS.
         const updatedCount = await tx.payment.updateMany({
-          where: { id: currentPayment.id, status: PaymentStatus.PENDING, deletedAt: null },
+          where: {
+            id: currentPayment.id,
+            status: PaymentStatus.PENDING,
+            deletedAt: null,
+          },
           data: { status: PaymentStatus.SUCCESS, amount: verifiedAmount! },
         });
         if (updatedCount.count !== 1) {
@@ -493,11 +505,19 @@ export class AdminPaymentService implements IAdminPaymentService {
         });
 
         // Recalculate order payment status using updated database state.
-        await recalculateOrderPaymentStatus(tx, existing.orderId, orderTotalPrice);
+        await recalculateOrderPaymentStatus(
+          tx,
+          existing.orderId,
+          orderTotalPrice,
+        );
       } else {
         // Conditional transition: only PENDING -> FAILED.
         const updatedCount = await tx.payment.updateMany({
-          where: { id: currentPayment.id, status: PaymentStatus.PENDING, deletedAt: null },
+          where: {
+            id: currentPayment.id,
+            status: PaymentStatus.PENDING,
+            deletedAt: null,
+          },
           data: { status: PaymentStatus.FAILED },
         });
         if (updatedCount.count !== 1) {

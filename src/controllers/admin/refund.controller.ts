@@ -3,6 +3,7 @@ import { errorCode } from "../../config/error-code";
 import { AdminRefundService } from "../../services/refund/admin.service";
 import { CustomRequest } from "../../types/common";
 import { createError } from "../../utils/common";
+import { cleanupUploadedFiles } from "../../utils/file-cleanup";
 
 const adminRefundService = new AdminRefundService();
 
@@ -56,9 +57,23 @@ export const createRefund = async (
         code: errorCode.unauthenticated,
       });
     }
-    const result = await adminRefundService.createRefund(req.body, createdById);
+    const file = (req as any).file as Express.Multer.File | undefined;
+    const storageFile = (req as any).storageFile;
+
+    const result = await adminRefundService.createRefund(
+      {
+        ...req.body,
+        image: storageFile?.value || file?.filename || null,
+        imagePublicId: storageFile?.publicId || null,
+      },
+      createdById,
+    );
+
+    (req as any).uploadedFiles = [];
+
     return res.status(201).json(result);
   } catch (error: any) {
+    await cleanupUploadedFiles(req);
     next(error);
   }
 };
@@ -79,9 +94,22 @@ export const updateRefund = async (
       });
     }
 
-    const result = await adminRefundService.updateRefund(id, req.body);
+    if ((req as any).file || (req as any).storageFile) {
+      throw createError({
+        message:
+          "Refund image cannot be updated. Void this refund and create a new one if the evidence or amount needs correction.",
+        status: 400,
+        code: errorCode.invalid,
+      });
+    }
+
+    const result = await adminRefundService.updateRefund(id, {
+      ...req.body,
+      reason: req.body.reason ?? null,
+    });
     return res.status(200).json(result);
   } catch (error: any) {
+    await cleanupUploadedFiles(req);
     next(error);
   }
 };

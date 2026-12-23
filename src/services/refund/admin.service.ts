@@ -1,4 +1,5 @@
 import {
+  Prisma,
   Refund,
   RefundStatus,
   TransactionDirection,
@@ -16,8 +17,8 @@ import {
   VoidRefundParams,
 } from "../../types/refund";
 import { createError } from "../../utils/common";
-import { findOrderRecordByCode } from "../order/order.helpers";
 import { lockOrderForUpdate } from "../order/order-locking";
+import { findOrderRecordByCode } from "../order/order.helpers";
 import {
   getOrderFinancialTotals,
   recalculateOrderPaymentStatus,
@@ -27,6 +28,7 @@ import {
   findRefundById,
   findRefundByIdWithOrder,
   parseRefundQueryParams,
+  refundListSelect,
   updateRefundRecord,
 } from "./refund.helpers";
 import { IAdminRefundService } from "./refund.interface";
@@ -45,14 +47,7 @@ export class AdminRefundService implements IAdminRefundService {
     const [items, total] = await Promise.all([
       prisma.refund.findMany({
         where,
-        include: {
-          order: {
-            select: {
-              id: true,
-              code: true,
-            },
-          },
-        },
+        select: refundListSelect,
         orderBy: {
           createdAt: "desc",
         },
@@ -99,7 +94,7 @@ export class AdminRefundService implements IAdminRefundService {
     params: CreateRefundParams,
     createdById: number,
   ): Promise<ServiceResponseT<Refund>> {
-    const { orderCode, amount, reason } = params;
+    const { orderCode, amount, reason, image, imagePublicId } = params;
 
     // Normalize the amount exactly once (express-validator allows numeric
     // strings such as "40" and "40.50"). Reject null/undefined before conversion.
@@ -186,6 +181,8 @@ export class AdminRefundService implements IAdminRefundService {
           amount: normalizedAmount,
           reason: reason ?? null,
           status: RefundStatus.SUCCESS,
+          image: image ?? null,
+          imagePublicId: imagePublicId ?? null,
         },
       });
 
@@ -222,7 +219,7 @@ export class AdminRefundService implements IAdminRefundService {
     id: number,
     params: UpdateRefundParams,
   ): Promise<ServiceResponseT<Refund>> {
-    const { reason } = params;
+    const { reason, image, imagePublicId, voidReason } = params;
 
     const existing = await findRefundById(id);
     if (!existing) {
@@ -233,9 +230,18 @@ export class AdminRefundService implements IAdminRefundService {
       });
     }
 
-    const refund = await updateRefundRecord(id, {
+    const data: Prisma.RefundUpdateInput = {
       reason: reason ?? null,
-    });
+    };
+
+    // Refund evidence image is immutable after creation. To correct image/amount, void and recreate.
+
+    // Void reason can only be updated while the refund is VOIDED; ignore it otherwise.
+    if (voidReason !== undefined && existing.status === RefundStatus.VOIDED) {
+      data.voidReason = voidReason ?? null;
+    }
+
+    const refund = await updateRefundRecord(id, data);
 
     return {
       success: true,

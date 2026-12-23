@@ -5,6 +5,8 @@ const mockConnectRedis = jest.fn();
 const mockStartWorker = jest.fn();
 const mockCloseWorker = jest.fn();
 const mockCloseQueue = jest.fn();
+const mockStartCronJobs = jest.fn();
+const mockStopCronJobs = jest.fn();
 
 let mockRedisReady = true;
 let mockRedisIsOpen = true;
@@ -34,6 +36,11 @@ jest.mock("../../src/jobs/order-expiration.worker", () => ({
 
 jest.mock("../../src/jobs/order-expiration.queue", () => ({
   closeOrderExpirationQueue: mockCloseQueue,
+}));
+
+jest.mock("../../src/jobs", () => ({
+  startCronJobs: mockStartCronJobs,
+  stopCronJobs: mockStopCronJobs,
 }));
 
 let exitSpy: jest.SpyInstance;
@@ -77,6 +84,8 @@ beforeEach(() => {
   mockQuit.mockResolvedValue(undefined);
   mockCloseWorker.mockResolvedValue(undefined);
   mockCloseQueue.mockResolvedValue(undefined);
+  mockStartCronJobs.mockImplementation(() => undefined);
+  mockStopCronJobs.mockResolvedValue(undefined);
   mockStartWorker.mockResolvedValue({});
 
   exitSpy = jest
@@ -107,33 +116,40 @@ const addedListener = (signal: "SIGINT" | "SIGTERM") => {
 };
 
 const expectShutdownOrder = () => {
+  expect(mockStopCronJobs).toHaveBeenCalledTimes(1);
   expect(mockCloseWorker).toHaveBeenCalledTimes(1);
   expect(mockCloseQueue).toHaveBeenCalledTimes(1);
   expect(mockQuit).toHaveBeenCalledTimes(1);
 
+  const stopCronOrder = mockStopCronJobs.mock.invocationCallOrder[0];
   const closeWorkerOrder = mockCloseWorker.mock.invocationCallOrder[0];
   const closeQueueOrder = mockCloseQueue.mock.invocationCallOrder[0];
   const quitOrder = mockQuit.mock.invocationCallOrder[0];
+  expect(stopCronOrder).toBeLessThan(closeWorkerOrder);
   expect(closeWorkerOrder).toBeLessThan(closeQueueOrder);
   expect(closeQueueOrder).toBeLessThan(quitOrder);
 };
 
 describe("application startup readiness gate (index.ts)", () => {
-  it("binds HTTP only after Redis readiness, then Worker readiness", async () => {
+  it("binds HTTP only after Redis readiness, then Worker readiness, then cron activation", async () => {
     await loadIndex();
 
     expect(mockConnectRedis).toHaveBeenCalledTimes(1);
     expect(mockStartWorker).toHaveBeenCalledTimes(1);
+    expect(mockStartCronJobs).toHaveBeenCalledTimes(1);
     expect(mockListen).toHaveBeenCalledTimes(1);
 
     const connectOrder = mockConnectRedis.mock.invocationCallOrder[0];
     const workerOrder = mockStartWorker.mock.invocationCallOrder[0];
+    const cronOrder = mockStartCronJobs.mock.invocationCallOrder[0];
     const listenOrder = mockListen.mock.invocationCallOrder[0];
     expect(connectOrder).toBeLessThan(workerOrder);
-    expect(workerOrder).toBeLessThan(listenOrder);
+    expect(workerOrder).toBeLessThan(cronOrder);
+    expect(cronOrder).toBeLessThan(listenOrder);
 
     expect(mockServerClose).not.toHaveBeenCalled();
     expect(exitSpy).not.toHaveBeenCalled();
+    expect(mockStopCronJobs).not.toHaveBeenCalled();
     expect(mockCloseWorker).not.toHaveBeenCalled();
     expect(mockQuit).not.toHaveBeenCalled();
   });
@@ -146,6 +162,7 @@ describe("application startup readiness gate (index.ts)", () => {
     await loadIndex();
 
     expect(mockStartWorker).not.toHaveBeenCalled();
+    expect(mockStartCronJobs).not.toHaveBeenCalled();
     expect(mockListen).not.toHaveBeenCalled();
     expectShutdownOrder();
     expect(exitSpy).toHaveBeenCalledWith(1);
@@ -160,6 +177,7 @@ describe("application startup readiness gate (index.ts)", () => {
 
     expect(mockConnectRedis).toHaveBeenCalledTimes(1);
     expect(mockStartWorker).not.toHaveBeenCalled();
+    expect(mockStartCronJobs).not.toHaveBeenCalled();
     expect(mockListen).not.toHaveBeenCalled();
     expectShutdownOrder();
     expect(exitSpy).toHaveBeenCalledWith(1);
@@ -174,12 +192,15 @@ describe("application startup readiness gate (index.ts)", () => {
       mockStartWorker.mock.invocationCallOrder[0],
     );
     expect(mockListen).not.toHaveBeenCalled();
+    // Cron is never activated when a dependency is not ready, and the
+    // fatal shutdown still stops it (no-op) before Worker teardown.
+    expect(mockStartCronJobs).not.toHaveBeenCalled();
     expect(mockServerClose).not.toHaveBeenCalled();
     expectShutdownOrder();
     expect(exitSpy).toHaveBeenCalledWith(1);
   });
 
-  it("graceful shutdown closes HTTP, then Worker → Queue → Redis, exactly once", async () => {
+  it("graceful shutdown closes HTTP, stops cron, then Worker → Queue → Redis, exactly once", async () => {
     await loadIndex();
     expect(mockListen).toHaveBeenCalledTimes(1);
 
@@ -192,6 +213,9 @@ describe("application startup readiness gate (index.ts)", () => {
     expect(exitSpy).toHaveBeenCalledWith(0);
     expect(
       mockServerClose.mock.invocationCallOrder[0],
+    ).toBeLessThan(mockStopCronJobs.mock.invocationCallOrder[0]);
+    expect(
+      mockStopCronJobs.mock.invocationCallOrder[0],
     ).toBeLessThan(mockCloseWorker.mock.invocationCallOrder[0]);
 
     // Repeated signals must not trigger duplicate cleanup.
@@ -199,6 +223,7 @@ describe("application startup readiness gate (index.ts)", () => {
     await flush();
 
     expect(mockServerClose).toHaveBeenCalledTimes(1);
+    expect(mockStopCronJobs).toHaveBeenCalledTimes(1);
     expect(mockCloseWorker).toHaveBeenCalledTimes(1);
     expect(mockCloseQueue).toHaveBeenCalledTimes(1);
     expect(mockQuit).toHaveBeenCalledTimes(1);
